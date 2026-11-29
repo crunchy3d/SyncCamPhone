@@ -30,13 +30,15 @@ videos with any stereo software (for example with [StereoMate](https://github.co
 
 ## Phones
 
-Tested with **Google Pixel 7a** (recommended), **Pixel 4** and **Xreal Beam Pro** (only left lens). Use two
-phones of the same model. Other Android phones (8.0 or newer) may work if their camera allows manual frame
+Tested with **Google Pixel 7a** (recommended), **Pixel 10 Pro**, **Pixel 4** and **Xreal Beam Pro** (only left
+lens). Two phones of the same model give the best stereo pairs. Different models are synchronised as well (tested:
+Pixel 4 with Xreal Beam Pro), but their lenses differ and the brightness of the two pictures can differ
+considerably. Other Android phones (8.0 or newer) may work if their camera allows manual frame
 timing - **Probe (camera tests) -> Timing test** in the app tells you.
 
 ## Download and install
 
-1. Download `SyncCamPhone_V0_107.apk` from the [Releases](../../releases) page on each phone.
+1. Download `SyncCamPhone_V0_108.apk` from the [Releases](../../releases) page on each phone.
 2. Download it with **Chrome** and open it from Chrome's download message; allow Chrome to "install unknown
    apps" when Android asks. (Opening the APK in Files by Google or Firefox may end with "The app wasn't
    installed" on some phones.)
@@ -51,11 +53,11 @@ turn on USB debugging). Nothing needs to be installed on the PC, and the APK goe
 Development test versions (newer, but less tested than the releases) are available at
 [mega.nz](https://mega.nz/folder/q6BygQKC#CWpQsq2VRka-N665Amcztg).
 
-Read the **[User Manual (PDF)](docs/SyncCamPhone_User_Manual_V0_107.pdf)** before the first use. Also in
-[German](docs/SyncCamPhone_User_Manual_V0_107_DE.pdf), [French](docs/SyncCamPhone_User_Manual_V0_107_FR.pdf),
-[Dutch](docs/SyncCamPhone_User_Manual_V0_107_NL.pdf), [Slovene](docs/SyncCamPhone_User_Manual_V0_107_SL.pdf),
-[Chinese (Simplified)](docs/SyncCamPhone_User_Manual_V0_107_ZH.pdf) and
-[Japanese](docs/SyncCamPhone_User_Manual_V0_107_JA.pdf) (the app itself is in English; the manuals keep its button and setting names in English).
+Read the **[User Manual (PDF)](docs/SyncCamPhone_User_Manual_V0_108.pdf)** before the first use. Also in
+[German](docs/SyncCamPhone_User_Manual_V0_108_DE.pdf), [French](docs/SyncCamPhone_User_Manual_V0_108_FR.pdf),
+[Dutch](docs/SyncCamPhone_User_Manual_V0_108_NL.pdf), [Slovene](docs/SyncCamPhone_User_Manual_V0_108_SL.pdf),
+[Chinese (Simplified)](docs/SyncCamPhone_User_Manual_V0_108_ZH.pdf) and
+[Japanese](docs/SyncCamPhone_User_Manual_V0_108_JA.pdf) (the app itself is in English; the manuals keep its button and setting names in English).
 
 ## Quick start
 
@@ -85,11 +87,12 @@ The manual is generated with Python (ReportLab, Pillow): `python docs/manual/mak
 
 ## How the sync works
 
-- The phones estimate their clock offsets from UDP round trips (a least-squares fit over the fastest
-  exchanges).
+- The phones estimate their clock offsets and drift from UDP round trips (a least-squares fit over the fastest
+  exchanges); the Wi-Fi of every phone is kept awake (low-latency lock).
 - Every camera runs with manual exposure and a fixed frame duration; the frame phase is steered by briefly
   changing `SENSOR_FRAME_DURATION` (as in Google's libsoftwaresync / RecSync), so the frames of all phones
-  start at the same time.
+  start at the same time. A rate term trims each camera's own frame period, so cameras whose frames run
+  slightly long or short (also other models) stay aligned.
 - A photo uses the frame closest to the agreed moment on every phone; the time difference is reported after
   each photo.
 
