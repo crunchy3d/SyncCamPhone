@@ -350,6 +350,8 @@ final class AstroCapture {
                     dng.writeByteBuffer(os, new android.util.Size(w, h), mg.toDngPixels(mm), 0);
                 }
                 int sc = mg.core.dngScale();
+                RawLevels lvd = RawLevels.of(chars, rr);      // dev03: real levels first, then x sc
+                DngPatch.setLevels(dtmp.getAbsolutePath(), lvd.black, lvd.white);
                 if (DngPatch.scaleLevels(dtmp.getAbsolutePath(), sc) >= 2) {
                     dngNote = String.format(Locale.US, "16-bit, pixels and levels x%d", sc);
                 }

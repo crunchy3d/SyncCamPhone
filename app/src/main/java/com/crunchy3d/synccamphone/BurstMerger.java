@@ -30,19 +30,14 @@ final class BurstMerger {
         MergeCore.Meta m = new MergeCore.Meta();
         m.W = width;
         m.H = height;
-        Integer wl = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
-        m.white = wl == null ? 1023 : wl;
+        RawLevels lv = RawLevels.of(chars, ref);          // dev03: the frame's real levels (10 Pro)
+        m.white = lv.white;
         Integer arr = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
         int a = arr == null ? 0 : arr;
         int[][] pat = {{0, 1, 1, 2}, {1, 0, 2, 1}, {1, 2, 0, 1}, {2, 1, 1, 0}};   // RGGB GRBG GBRG BGGR
         System.arraycopy(pat[Math.min(3, Math.max(0, a))], 0, m.color, 0, 4);
         System.arraycopy(m.color, 0, color, 0, 4);
-        float[] bl = ref.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
-        android.hardware.camera2.params.BlackLevelPattern bp =
-                chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
-        for (int i = 0; i < 4; i++) {
-            m.black[i] = bl != null ? bl[i] : bp != null ? bp.getOffsetForIndex(i % 2, i / 2) : 64;
-        }
+        for (int i = 0; i < 4; i++) m.black[i] = lv.black[i];
         android.hardware.camera2.params.RggbChannelVector g = ref.get(CaptureResult.COLOR_CORRECTION_GAINS);
         if (g != null) {
             m.wb[0] = g.getRed();

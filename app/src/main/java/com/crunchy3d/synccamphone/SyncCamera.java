@@ -15,6 +15,8 @@ import android.hardware.camera2.TotalCaptureResult;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
+import android.util.Log;
 import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
@@ -234,6 +236,28 @@ final class SyncCamera {
     private int stepCounter;
     private int generation;                   // invalidates callbacks of closed sessions
 
+    // Watchdog (2026-11-28, Pixel 10 Pro: after an HDR burst the camera was closed and never reopened):
+    // if the camera should run but no frame arrived for a while, open it again. Logs go to logcat "SyncCamera".
+    static final String TAG = "SyncCamera";
+    private static final long WATCHDOG_MS = 3000;
+    private volatile long lastFrameMs = SystemClock.elapsedRealtime();
+    private volatile boolean paused;
+    private final Runnable watchdog = new Runnable() {
+        @Override public void run() {
+            long now = SystemClock.elapsedRealtime();
+            Settings s = settings;
+            long limit = s == null ? WATCHDOG_MS : Math.max(WATCHDOG_MS, 3 * s.periodNs / 1_000_000L);
+            if (s != null && !paused && !recording && astro == null && astroPending == null
+                    && now - lastFrameMs > limit) {
+                Log.w(TAG, "watchdog: no frame for " + (now - lastFrameMs) + " ms (status '" + status
+                        + "', active " + (active != null) + ") -> reopen");
+                status = "camera restarted (no frames)";
+                reopen();
+            }
+            handler.postDelayed(this, 1000);
+        }
+    };
+
     SyncCamera(CameraManager cm, String cameraId, TextureView view, FrameListener listener) {
         this.cm = cm;
         this.cameraId = cameraId;
@@ -248,6 +272,7 @@ final class SyncCamera {
         photoThread = new HandlerThread("SyncCameraPhoto");
         photoThread.start();
         photoHandler = new Handler(photoThread.getLooper());
+        handler.postDelayed(watchdog, 1000);
         // After the app was in the background Android gives the preview a new SurfaceTexture; the
         // running session still draws into the old one (frozen preview): reopen with the new one.
         view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
@@ -761,15 +786,22 @@ final class SyncCamera {
         Image.Plane p = img.getPlanes()[0];
         java.nio.ShortBuffer sb = p.getBuffer().order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer();
         int stride = p.getRowStride() / 2, w = img.getWidth(), h = img.getHeight();
-        Integer wl = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
-        android.hardware.camera2.params.BlackLevelPattern bp =
-                chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
-        float white = wl == null ? 1023 : wl, black = bp == null ? 64 : bp.getOffsetForIndex(0, 0);
+        // dev03: the frame's real levels (10 Pro: characteristics 256/4095, stream 64/~1023)
+        RawLevels lv = rawLevels != null ? rawLevels : RawLevels.of(chars, null);
+        float white = lv.white, black = lv.black0();
         int[] hist = new int[1025];
         int n = 0, clipped = 0;
+        int[] cmax = new int[4], cmin = {65535, 65535, 65535, 65535}, cAtMax = new int[4];   // DEVELOPMENT (dev02)
         for (int y = 0; y < h; y += 5) {             // odd step: all four CFA colours
             for (int x = 0; x < w; x += 5) {
-                float v = ((sb.get(y * stride + x) & 0xFFFF) - black) / (white - black);
+                int raw = sb.get(y * stride + x) & 0xFFFF, ci = ((y & 1) << 1) | (x & 1);
+                if (raw > cmax[ci]) {
+                    cmax[ci] = raw;
+                    cAtMax[ci] = 0;
+                }
+                if (raw >= cmax[ci] - 8) cAtMax[ci]++;
+                if (raw < cmin[ci]) cmin[ci] = raw;
+                float v = (raw - black) / (white - black);
                 int b = Math.min(1024, Math.max(0, Math.round(v * 1024)));
                 hist[b]++;
                 if (v >= 0.98f) clipped++;
@@ -813,6 +845,12 @@ final class SyncCamera {
         float[] hf = new float[hist.length];
         for (int b = 0; b < hist.length; b++) hf[b] = hist[b];
         rawHist = hf;
+        PhotoBurst.rawLevels = String.format(java.util.Locale.US,
+                "white %.0f black %.0f | dark %.5f median %.5f p99.5 %.4f p99.9 %.4f clipped>=98%% %.4f | "
+                        + "max raw per CFA %d/%d/%d/%d (samples within 8 of max %d/%d/%d/%d) min raw %d/%d/%d/%d | %dx%d stride %d",
+                white, black, rawDark, rawMedian, p995 / 1024f, p999 / 1024f, clipped / (float) n,
+                cmax[0], cmax[1], cmax[2], cmax[3], cAtMax[0], cAtMax[1], cAtMax[2], cAtMax[3],
+                cmin[0], cmin[1], cmin[2], cmin[3], w, h, stride) + " | levels " + lv;
     }
 
     /** Photo thread: a RAW image in burst mode -> running burst, or the ring. */
@@ -1029,6 +1067,7 @@ final class SyncCamera {
 
     void release() {
         settings = null;
+        handler.removeCallbacks(watchdog);
         handler.post(() -> {
             stopRecordingOnThread();
             if (recorder != null) {
@@ -1047,6 +1086,26 @@ final class SyncCamera {
      * Requests one frame with duration period + delta (call on the camera thread, i.e. from
      * onFrame). Returns the tag of the step frame, or null if not possible.
      */
+    /** P + rate (DEVELOPMENT #46): added to the duration of every stream frame (the camera's own period trim). */
+    volatile RawLevels rawLevels;                     // dev03: levels of the latest frame (capture result)
+    volatile long frameDurationNs;
+    volatile long frameSkewNs;
+    volatile float frameFocusD = Float.NaN;
+    volatile int frameLensState = -1;
+    volatile long frameExposureNs;                  // exposure of the frame just delivered (camera thread)
+    volatile long trimNs;
+
+    void setTrim(long ns) {
+        if (ns == trimNs) return;
+        trimNs = ns;
+        handler.post(this::refreshRepeating);
+    }
+
+    /** A phase step could be requested now (stream running, no HDR burst / astro series). */
+    boolean stepsAllowed() {
+        return active != null && session != null && burst == null && astro == null;
+    }
+
     String requestStep(long deltaNs) {
         Settings a = active;
         if (a == null || session == null) return null;
@@ -1080,6 +1139,9 @@ final class SyncCamera {
     // ------------------------------------------------------------------ camera thread
 
     private void close() {
+        if (device != null || session != null) {
+            Log.i(TAG, "close camera (gen " + generation + ", status '" + status + "')", new Throwable("caller"));
+        }
         lookFrames = 0;
         activePhysicalId = null;
         if (recording) {
@@ -1142,6 +1204,8 @@ final class SyncCamera {
     }
 
     private void reopen() {
+        Log.i(TAG, "reopen", new Throwable("caller"));
+        lastFrameMs = SystemClock.elapsedRealtime();
         close();
         final Settings s = settings;
         if (s == null) return;
@@ -1165,6 +1229,7 @@ final class SyncCamera {
                     createSession(s, gen);
                 }
                 @Override public void onDisconnected(CameraDevice d) {
+                    Log.w(TAG, "camera disconnected (gen " + gen + "/" + generation + ")");
                     d.close();
                     if (gen == generation) {
                         active = null;
@@ -1173,6 +1238,7 @@ final class SyncCamera {
                     }
                 }
                 @Override public void onError(CameraDevice d, int error) {
+                    Log.w(TAG, "camera error " + error + " (gen " + gen + "/" + generation + ")");
                     d.close();
                     if (gen == generation) {
                         active = null;
@@ -1181,8 +1247,10 @@ final class SyncCamera {
                     }
                 }
             }, handler);
-        } catch (Exception e) {
+        } catch (Throwable e) {          // also OutOfMemoryError (large RAW / JPEG readers)
+            Log.e(TAG, "cannot open camera", e);
             status = "cannot open camera: " + e.getMessage();
+            retryOpen();
         }
     }
 
@@ -1197,7 +1265,13 @@ final class SyncCamera {
      * The activity is visible again: the preview surface may be new and the camera may have been
      * taken by another app in the meantime -> open the camera again (not during a recording).
      */
+    void onPause() {
+        paused = true;
+    }
+
     void onResume() {
+        paused = false;
+        lastFrameMs = SystemClock.elapsedRealtime();
         handler.post(() -> {
             if (settings == null) return;
             if (recording) {
@@ -1499,15 +1573,21 @@ final class SyncCamera {
                                                 ? " (camera JPEG stalls: Advanced > Photo JPEG: app)" : "")
                                                 : videoSize);
                             } catch (Exception e) {
+                                Log.e(TAG, "cannot start stream", e);
                                 status = "cannot start stream: " + e.getMessage();
+                                retryOpen();
                             }
                         }
                         @Override public void onConfigureFailed(CameraCaptureSession cs) {
+                            Log.e(TAG, "session configuration failed (gen " + gen + "/" + generation + ")");
                             status = "session configuration failed";
+                            if (gen == generation) retryOpen();
                         }
                     }, handler);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            Log.e(TAG, "cannot create session", e);
             status = "cannot create session: " + e.getMessage();
+            retryOpen();
         }
     }
 
@@ -1518,6 +1598,8 @@ final class SyncCamera {
     /** longExposureNs > 0: an HDR-burst longer frame (RAW target only, that exposure and ISO). */
     private CaptureRequest buildRequest(Settings s, long frameDurationNs, String tag, long longExposureNs, int longIso)
             throws Exception {
+        // P + rate (DEVELOPMENT #46): the stream frames and phase steps carry the period trim
+        if (longExposureNs <= 0 && tag != null && (tag.startsWith("R") || tag.startsWith("S"))) frameDurationNs += trimNs;
         CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
         applyZoom(b);
         if (longExposureNs > 0) {
@@ -1924,6 +2006,7 @@ final class SyncCamera {
         @Override
         public void onCaptureCompleted(CameraCaptureSession cs, CaptureRequest request, TotalCaptureResult result) {
             if (cs != session) return;
+            lastFrameMs = SystemClock.elapsedRealtime();
             Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
             if (ts == null) return;
             Object tag = request.getTag();
@@ -1934,6 +2017,19 @@ final class SyncCamera {
                 asR.leadResult(t, ex == null ? -1 : ex, fd == null ? -1 : fd,
                         request.get(CaptureRequest.SENSOR_EXPOSURE_TIME), request.get(CaptureRequest.SENSOR_FRAME_DURATION));
             }
+            RawLevels lv = RawLevels.of(chars, result);     // dev03: the frame's real RAW levels
+            rawLevels = lv;
+            PhotoBurst.lastLevels = lv;
+            Long fexp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+            frameExposureNs = fexp == null ? 0 : fexp;    // 2026-11-29 (#43): phase at the END of the exposure
+            Long fdur = result.get(CaptureResult.SENSOR_FRAME_DURATION);
+            frameDurationNs = fdur == null ? 0 : fdur;    // DEVELOPMENT log (#46)
+            Long fskew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
+            frameSkewNs = fskew == null ? 0 : fskew;
+            Float ffd = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+            frameFocusD = ffd == null ? Float.NaN : ffd;
+            Integer fls = result.get(CaptureResult.LENS_STATE);
+            frameLensState = fls == null ? -1 : fls;       // 0 stationary, 1 moving
             listener.onFrame(ts, t);
             onLookResult(request, result);
             PhotoCapture ph = photo;

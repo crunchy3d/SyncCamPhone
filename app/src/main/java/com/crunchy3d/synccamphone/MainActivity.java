@@ -64,8 +64,20 @@ public class MainActivity extends Activity {
             inner.addView(row);
         }
 
-        addButton(colA, "CONTROL + CAMERA", SyncActivity.ROLE_MASTER_CAMERA, land);
-        addButton(colA, "CAMERA", SyncActivity.ROLE_CAMERA, land);
+        // dev08 (user 2026-11-29): CONTROL + CAMERA and CAMERA side by side (touch is more precise horizontally)
+        LinearLayout pair = new LinearLayout(this);
+        pair.setOrientation(LinearLayout.HORIZONTAL);
+        addButton(pair, "CONTROL + CAMERA", SyncActivity.ROLE_MASTER_CAMERA, land);
+        addButton(pair, "CAMERA", SyncActivity.ROLE_CAMERA, land);
+        for (int k = 0; k < 2; k++) {
+            LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(0, dp(land ? 56 : 64), 1f);
+            hp.setMargins(k == 0 ? 0 : dp(4), 0, k == 0 ? dp(4) : 0, 0);
+            pair.getChildAt(k).setLayoutParams(hp);
+        }
+        LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pp.setMargins(0, dp(4), 0, dp(4));
+        colA.addView(pair, pp);
         addButton(colA, "CONTROL only", SyncActivity.ROLE_MASTER_ONLY, land);
         // a single phone (no stereo pair): master + camera with MONO file names, no position question
         Button mono = new Button(this);
@@ -147,12 +159,30 @@ public class MainActivity extends Activity {
                 return;
             }
             // every start: the phones may have changed places (file names end with -l / -r)
-            new android.app.AlertDialog.Builder(this)
+            // dev08: LEFT and RIGHT side by side, like the phones
+            LinearLayout sides = new LinearLayout(this);
+            sides.setOrientation(LinearLayout.HORIZONTAL);
+            sides.setPadding(dp(16), dp(8), dp(16), 0);
+            final android.app.AlertDialog[] dlg = new android.app.AlertDialog[1];
+            String[] sideText = {"LEFT\nfiles -l", "RIGHT\nfiles -r"};
+            for (int k = 0; k < 2; k++) {
+                final int which = k;
+                Button sb = new Button(this);
+                sb.setText(sideText[k]);
+                sb.setAllCaps(false);
+                sb.setTextSize(18);
+                sb.setOnClickListener(w -> {
+                    if (dlg[0] != null) dlg[0].dismiss();
+                    i.putExtra(SyncActivity.EXTRA_SIDE, which);
+                    startActivity(i);
+                });
+                LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, dp(80), 1f);
+                sp.setMargins(k == 0 ? 0 : dp(4), 0, k == 0 ? dp(4) : 0, 0);
+                sides.addView(sb, sp);
+            }
+            dlg[0] = new android.app.AlertDialog.Builder(this)
                     .setTitle("Position of this camera")
-                    .setItems(new String[]{"LEFT camera (files -l)", "RIGHT camera (files -r)"}, (d, which) -> {
-                        i.putExtra(SyncActivity.EXTRA_SIDE, which);
-                        startActivity(i);
-                    })
+                    .setView(sides)
                     .setNegativeButton("Cancel", null)
                     .show();
         });

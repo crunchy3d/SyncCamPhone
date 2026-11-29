@@ -74,11 +74,19 @@ final class PhotoCapture {
             dng.setOrientation(o);
             dng.setDescription(String.format(Locale.US, App.TITLE + " photo #%d, %s, aspect %s, frame - target %+.1f us",
                     seq, name, ASPECTS[aspect], (bestRawMaster - targetMaster) / 1e3));
-            Downloads.Out out = Downloads.open(ctx, file, "image/x-adobe-dng");
-            try (OutputStream os = out.stream) {
-                dng.writeImage(os, bestRaw);
+            // dev03: written to a cache file first, the frame's real levels set (10 Pro), then copied
+            java.io.File tmp = new java.io.File(ctx.getCacheDir(), "photo.dng");
+            try (java.io.FileOutputStream fo = new java.io.FileOutputStream(tmp)) {
+                dng.writeImage(fo, bestRaw);
             }
             dng.close();
+            RawLevels lv = RawLevels.of(chars, r);
+            DngPatch.setLevels(tmp.getAbsolutePath(), lv.black, lv.white);
+            Downloads.Out out = Downloads.open(ctx, file, "image/x-adobe-dng");
+            try (OutputStream os = out.stream) {
+                java.nio.file.Files.copy(tmp.toPath(), os);
+            }
+            tmp.delete();
             return ", DNG";
         } catch (Exception e) {
             return ", RAW failed: " + e.getMessage();

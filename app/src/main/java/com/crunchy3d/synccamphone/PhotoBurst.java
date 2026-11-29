@@ -628,6 +628,9 @@ final class PhotoBurst {
     // night mode of JPEG / RAW (item 19): -1 = HDR (JPEG + merged DNG), 0 JPEG only, 1 merged DNG only,
     // 2 both
     volatile int outFormat = -1;
+    static volatile RawLevels lastLevels;             // dev03: levels of the latest frame (SyncCamera)
+    static volatile String rawLevels = "-";          // DEVELOPMENT (dev02): set by SyncCamera.updateRawStats
+    static volatile String planDebug = "";           // DEVELOPMENT (dev02): set by SyncActivity.computeHdrPlan
 
     String finish(boolean keepFrames) {
         finished = true;
@@ -640,8 +643,11 @@ final class PhotoBurst {
         final boolean saveJpg = outFormat != 1, saveDng = outFormat != 0;
         meta.append(String.format(Locale.US, "target %d%nperiod %d%nrotation %d%naspect %s%nframes %d%n",
                 targetMaster, periodNs, rotation, PhotoCapture.ASPECTS[aspect], frames.size()));
-        Integer white = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
-        meta.append("white_level ").append(white).append('\n');
+        RawLevels lvm = lastLevels;
+        meta.append("white_level ").append(String.valueOf(lvm != null ? (Object) lvm.white : chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)))
+                .append('\n');
+        meta.append("# levels ").append(lvm).append(" (characteristics: white ")
+                .append(chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL)).append(")\n");
         meta.append("# k,file,tsLocal,tsMaster,master-target_us,exposure_ns,iso,wb_gains(r;ge;go;b),ccm(9),black(4)\n");
         // frames whose result came late, then the plan frames
         for (Frm img : pending) place(img, clock.toMaster(img.getTimestamp()), planOfWait(img.getTimestamp()));
@@ -821,6 +827,8 @@ final class PhotoBurst {
                     dng.writeByteBuffer(os, new android.util.Size(w, h), mg.toDngPixels(m), 0);
                 }
                 int dngScale = mg.core.dngScale();
+                RawLevels lvd = RawLevels.of(chars, rr);      // dev03: real levels first, then x dngScale
+                DngPatch.setLevels(dtmp.getAbsolutePath(), lvd.black, lvd.white);
                 int patched = DngPatch.scaleLevels(dtmp.getAbsolutePath(), dngScale);
                 if (patched < 2) throw new java.io.IOException("levels not found (" + patched + ")");
                 dngNote = String.format(Locale.US, "16-bit, pixels and levels x%d", dngScale);

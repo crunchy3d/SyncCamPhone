@@ -43,6 +43,14 @@ final class ClockEstimator {
     private static final double KEEP_FRACTION = 0.10;
     private static final int MIN_FIT = 8;
     private static final double MIN_DRIFT_SPAN_S = 10;
+    private static final double SLOPE_PRIOR = 10_000;     // ns/s = 10 ppm (ridge prior of the drift)
+    private static final double SLOPE_MAX = 20_000;       // ns/s = 20 ppm (window shorter than SLOPE_OPEN_S)
+    // dev10 (2026-11-29): Beam Pro vs Pixel 4 drift -32 ppm; the 20 ppm limit made the fit wrong by 12 us per second
+    // (prior dropped after 2 min, sync lost). With 30 s of pings the slope is known to < 1 ppm: then up to 100 ppm
+    // (two crystals of +-50 ppm). Pixel pairs (< 5 ppm) never reach the limit.
+    private static final double SLOPE_MAX_OPEN = 100_000; // ns/s = 100 ppm
+    private static final double SLOPE_OPEN_S = 30;
+    private static final double SLOPE_FADE_S = 40;
     // EVEN SELECTION (2026-11-22): the fastest 10 % PER 10 s SLICE instead of the fastest 10 % of the
     // whole window. At the start the app pings faster and a hotspot may be quickest in the first
     // seconds: all chosen samples came from there, and extrapolating them with a ~5 ppm drift made
@@ -67,7 +75,8 @@ final class ClockEstimator {
     }
 
     /** Fit result: a = offset at x = 0, b = slope (ns/s), sigma, se = standard error of a. */
-    private static double[] fit(List<Sample> pts, long now, boolean withSlope) {
+    private static double[] fit(List<Sample> pts, long now, double slopeW) {
+        boolean withSlope = slopeW > 0;
         int n = pts.size();
         double mx = 0, my = 0;
         for (Sample s : pts) {
@@ -83,6 +92,26 @@ final class ClockEstimator {
             sxy += dx * (s.offset - my);
         }
         double b = withSlope && sxx > 0 ? sxy / sxx : 0;
+        if (b != 0) {
+            // 2026-11-29: the first slope (10 s of pings) was badly wrong and switched on in one step. Shrink it
+            // towards 0 by its own uncertainty against a prior of 0 +- 10 ppm (ridge), so it grows in smoothly
+            // as the window lengthens; and never beyond +-20 ppm (crystals).
+            double ss0 = 0;
+            for (Sample s : pts) {
+                double e = s.offset - (my + b * ((s.localMid - now) / 1e9 - mx));
+                ss0 += e * e;
+            }
+            double s2 = ss0 / Math.max(1, n - 2);
+            b = sxy / (sxx + s2 / (SLOPE_PRIOR * SLOPE_PRIOR));
+            long tMin = Long.MAX_VALUE, tMax = Long.MIN_VALUE;
+            for (Sample s : pts) {
+                tMin = Math.min(tMin, s.localMid);
+                tMax = Math.max(tMax, s.localMid);
+            }
+            double spanS = (tMax - tMin) / 1e9;
+            double lim = spanS >= SLOPE_OPEN_S ? SLOPE_MAX_OPEN : SLOPE_MAX;     // dev10
+            b = Math.max(-lim, Math.min(lim, b)) * slopeW;
+        }
         double a = my - b * mx;
         double ss = 0;
         for (Sample s : pts) {
@@ -142,7 +171,8 @@ final class ClockEstimator {
             return r;
         }
 
-        boolean withSlope = r.windowS >= MIN_DRIFT_SPAN_S;
+        // 2026-11-29: the slope is faded in between 10 s and 50 s of window (was: switched on at 10 s)
+        double withSlope = Math.max(0, Math.min(1, (r.windowS - MIN_DRIFT_SPAN_S) / SLOPE_FADE_S));
         double[] f = fit(sel, now, withSlope);
 
         // robust outlier rejection (3 sigma via median absolute deviation), then refit

@@ -115,6 +115,12 @@ final class MasterNode {
     volatile int remoteMode;                  // item 20: 1 = remote trigger of another camera app
     volatile int lens;                        // Lenses kind (0 = main, always at start)
     volatile boolean fillLost;                // fill lost video frames (encoder repeat), default off
+    // DEVELOPMENT (#46): sync controller on the camera phones: 0 = classic (filter + overshoot), 1 = PI
+    volatile int syncCtrl;
+    volatile double piKp = 30, piKi = 1000;
+    volatile double uiMinUs = -10, uiMaxUs = 10;      // PI anti-windup limits of ui (us per frame)
+    volatile double qUs;                              // line step of the frame duration (us), 0 = auto
+    volatile double rateWinS = 30;                    // P + rate: window of the rate fit (s)
     volatile int previewW = 1920;             // preview width limit (VIDEO tab: 1920 / 1280 / 960 / 720)
     volatile boolean cbr;                     // constant video bitrate (else VBR: the bitrate is a maximum)
     volatile int timelapse;                   // 0, or the first photo number of the running time-lapse
@@ -149,6 +155,7 @@ final class MasterNode {
     volatile String refId = "";
     volatile boolean refValid;
     volatile long refT0;
+    volatile long gridShiftNs;                // 2026-11-29 (#43): the grid is at the END of the exposure; own exposure
     volatile double refPeriodNs;
     private final boolean hasOwnCamera;
 
@@ -300,7 +307,7 @@ final class MasterNode {
         if (refValid && refPeriodNs > 0) {
             // exactly on a frame of the reference grid: every camera's nearest frame is ~0 away
             double k = effFormat() == 3 ? Math.floor((t - refT0) / refPeriodNs) : Math.ceil((t - refT0) / refPeriodNs);
-            t = refT0 + Math.round(k * refPeriodNs);
+            t = refT0 + Math.round(k * refPeriodNs) - gridShiftNs;   // back to the exposure start (frame timestamps)
         }
         photoTime = t;
         // the number continues after the highest file number on any phone (file names
@@ -359,7 +366,8 @@ final class MasterNode {
                 photoAspect, effFormat(), conformFps, videoBitrate, hevc ? 1 : 0, appJpeg ? 1 : 0, tone, keepBurstFrames ? 1 : 0,
                 effHdrMode(), brightness, natural ? 1 : 0, hdrPlan, toneShare ? 1 : 0, jpegQuality,
                 aeActive ? 1 : 0, aeAllow, standby ? 1 : 0, sharpLevel, clarityLevel, astroStopSeq,
-                photoMode ? nightOut : -1, gpuMode, remoteMode, lens, cbr ? 1 : 0, timelapse, sideWarn.replace('|', '/'), previewW, fillLost ? 1 : 0);
+                photoMode ? nightOut : -1, gpuMode, remoteMode, lens, cbr ? 1 : 0, timelapse, sideWarn.replace('|', '/'), previewW, fillLost ? 1 : 0,
+                syncCtrl, piKp, piKi, uiMinUs, uiMaxUs, qUs, rateWinS);
     }
 
     /** The master's rendering of HDR burst #seq -> all cameras (sent 3x: UDP). */
@@ -398,7 +406,7 @@ final class MasterNode {
 
     private void receiveLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
-        byte[] buf = new byte[1024];
+        byte[] buf = new byte[8192];   // 2026-11-28: room for long messages (was 1024; camera side was 512)
         DatagramPacket p = new DatagramPacket(buf, buf.length);
         while (runningNet) {
             try {

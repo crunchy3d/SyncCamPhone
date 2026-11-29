@@ -258,6 +258,13 @@ public class SyncActivity extends Activity {
                 master = new MasterNode(SyncNet.deviceName(this), role == ROLE_MASTER_CAMERA);
                 loadPhotoPrefs();
                 master.start();
+                // dev07 (2026-11-29): the CONTROL's Wi-Fi must not sleep either (CameraNode holds the same
+                // lock): without it the CAMERA's pings arrived up to ~100 ms late in some runs (power save)
+                android.net.wifi.WifiManager wm = getSystemService(android.net.wifi.WifiManager.class);
+                masterWifiLock = wm.createWifiLock(android.os.Build.VERSION.SDK_INT >= 29
+                        ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, App.NAME + " control");
+                masterWifiLock.acquire();
             }
         } catch (Exception e) {
             header.setText("Network error: " + e.getMessage());
@@ -308,6 +315,12 @@ public class SyncActivity extends Activity {
     private boolean resumedOnce;
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        if (syncCamera != null) syncCamera.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         ui.removeCallbacks(tick);
@@ -315,19 +328,97 @@ public class SyncActivity extends Activity {
         if (orientationListener != null) orientationListener.disable();
         if (syncCamera != null) syncCamera.release();
         if (master != null) master.stop();
+        if (masterWifiLock != null && masterWifiLock.isHeld()) masterWifiLock.release();
         if (camera != null) camera.stop();
     }
+
+    private android.net.wifi.WifiManager.WifiLock masterWifiLock;   // dev07: CONTROL phone
 
     // ------------------------------------------------------------------ local camera
 
     /** Called on the camera thread for every frame. */
     private void onFrame(long timestampNs, String tag) {
+        // 2026-11-29 (#43): the phase is measured at the END of the exposure. SENSOR_TIMESTAMP is the start; an
+        // exposure change moves the start although the readout grid stays (run 1: +150 us in 0.5 s, no step sent)
+        long expNs = syncCamera.frameExposureNs;
+        // 2026-11-29: the timestamp cleaning (FrameClock) was removed again (user): with displaced timestamps
+        // lasting longer than its 30 frames it turned a slow disturbance into a jump of up to 500 us
+        long pts = timestampNs + expNs;
         if (master != null) {
             // master's own camera: master time = local time; it is the reference, never steers
-            aligner.onFrame(timestampNs, tag, null, false, syncCamera);
+            master.gridShiftNs = expNs;
+            aligner.onFrame(pts, tag, null, false, syncCamera);
+            if (FrameLog.ENABLED) {                       // DEVELOPMENT (#46): why the CONTROL grid jumps
+                if (ctrlLog == null) ctrlLog = new FrameLog(this, "frames_ctrl");
+                long g0 = aligner.ownT0;
+                double p = aligner.ownPeriodNs;
+                double g = Double.NaN;
+                if (g0 != 0 && p > 0) {
+                    if (ctrlGrid0 == 0) ctrlGrid0 = g0;
+                    double d = (double) (g0 - ctrlGrid0);
+                    g = d - p * Math.rint(d / p);
+                }
+                ctrlLog.control(timestampNs, tag, expNs, syncCamera.frameDurationNs, g, syncCamera.frameSkewNs,
+                        syncCamera.frameFocusD, syncCamera.frameLensState, 0);
+            }
         } else if (camera != null) {
             boolean correct = camera.running && camera.align && !camera.isReference();
-            aligner.onFrame(camera.toMaster(timestampNs), tag, camera.ref, correct, syncCamera);
+            long tm = camera.toMaster(pts);
+            aligner.piMode = camera.syncCtrl >= 1;        // DEVELOPMENT (#46): 1 PI, 2 P + rate
+            aligner.rateMode = camera.syncCtrl == 2;
+            aligner.rateWinS = camera.rateWinS;
+            aligner.clockRate = camera.clockRate();
+            if (camera.syncCtrl != 2 && syncCamera.trimNs != 0) {
+                syncCamera.setTrim(0);
+                aligner.trimNs = 0;
+                aligner.rRes = Double.NaN;      // measured with the old trim
+            }
+            rememberRate();
+            aligner.piKp = camera.piKp;
+            aligner.piKi = camera.piKi;
+            aligner.uiMinNs = camera.uiMinUs * 1e3;
+            aligner.uiMaxNs = camera.uiMaxUs * 1e3;
+            aligner.qManualNs = camera.qUs * 1e3;
+            aligner.localNs = pts;
+            aligner.onFrame(tm, tag, camera.ref, correct, syncCamera);
+            if (FrameLog.ENABLED) {                       // DEVELOPMENT per-frame log (#46)
+                if (frameLog == null) frameLog = new FrameLog(this);
+                long ce = camera.clockErrNs;
+                frameLog.frame(timestampNs, aligner.frameE, aligner.frameU, aligner.frameUf, aligner.frameDelta,
+                        tm == Long.MIN_VALUE ? Double.NaN : tm - pts, ce >= 0 ? ce : Double.NaN,
+                        aligner.frameUi, aligner.frameEm, aligner.frameQ, aligner.frameOwed,
+                        aligner.frameTrim, aligner.frameSlope, expNs, tag, syncCamera.frameDurationNs,
+                        syncCamera.frameSkewNs, syncCamera.frameFocusD, syncCamera.frameLensState, 0);
+            }
+        }
+    }
+
+    private FrameLog frameLog;                            // DEVELOPMENT (#46), camera thread
+    private FrameLog ctrlLog;                             // DEVELOPMENT (#46), CONTROL phone
+    private long ctrlGrid0;
+    private String rateMaster;
+    private int rateFrames;
+
+    /** P + rate: the measured rate per CONTROL phone is remembered (start value next time). Camera thread. */
+    private void rememberRate() {
+        String m = camera.masterName;
+        if (m == null || m.isEmpty()) return;
+        android.content.SharedPreferences p = getSharedPreferences("rate", MODE_PRIVATE);
+        String key = "r_" + m;
+        if (!m.equals(rateMaster)) {
+            rateMaster = m;
+            aligner.rateInitNs = p.contains(key) ? p.getFloat(key, 0f) : Double.NaN;
+        }
+        // 2026-11-29: remember the computed rate without the trim (the start value until 45 intervals are measured)
+        // instead of the phase-slope fit, which was wrong for about a minute
+        double rTotal = aligner.rRes - aligner.trimNs;
+        if (++rateFrames % 300 == 0 && !Double.isNaN(rTotal)) {
+            p.edit().putFloat(key, (float) rTotal).apply();
+        }
+        // 2026-11-29: the line step q belongs to this phone's sensor: remember it as the start value
+        if (aligner.qInitNs == 0) aligner.qInitNs = p.getFloat("q_own", 0f);
+        if (rateFrames % 300 == 150 && !Double.isNaN(aligner.qEstNs)) {
+            p.edit().putFloat("q_own", (float) aligner.qEstNs).apply();
         }
     }
 
@@ -507,7 +598,11 @@ public class SyncActivity extends Activity {
         e.setSingleLine();
         e.setTextSize(14);
         // Enter = done: keyboard closed, editing ends, value saved (not: jump to the next field)
-        e.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE);
+        // no full-screen edit line of the keyboard in landscape (it sits top left, under the rounded corner
+        // of the Pixel 10 Pro): edit in place
+        e.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN);
         e.setOnEditorActionListener((v, actionId, ev) -> {
             boolean enter = actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE
                     || actionId == android.view.inputmethod.EditorInfo.IME_ACTION_NEXT
@@ -1711,6 +1806,15 @@ public class SyncActivity extends Activity {
         subhead(sys, "Sync test (LED)");
         seg(sys, "Frame alignment", new String[]{"On", "Off (tests only)"}, () -> master.align ? 0 : 1,
                 k -> sendState(master.running, k == 0));
+        // V0.108: P + rate is the controller; the classic one of V0.107 stays as an option (user 2026-11-29)
+        seg(sys, "Sync controller", new String[]{"P + rate", "Classic (V0.107)"}, () -> master.syncCtrl == 0 ? 1 : 0,
+                k -> {
+                    master.syncCtrl = k == 1 ? 0 : 2;
+                    master.lookChanged("sync controller " + (k == 1 ? "classic" : "P + rate"));
+                    savePhotoPrefs();
+                });
+        hint(sys, "P + rate (default): steady frame alignment, also between different phone models. Classic: the "
+                + "controller of V0.107 (filter and overshoot steps).");
         LinearLayout ledRow = fieldRow(sys);
         asymEdit = field(ledRow, "Wi-Fi asym us", "");
         asymEdit.setHint("auto");              // empty: every camera its own model's value
@@ -2776,6 +2880,13 @@ public class SyncActivity extends Activity {
                 .putBoolean("cbr", master.cbr)
                 .putInt("previewW", master.previewW)
                 .putBoolean("fillLost", master.fillLost)
+                .putInt("syncCtrl108", master.syncCtrl)
+                .putFloat("piKp", (float) master.piKp)
+                .putFloat("piKi", (float) master.piKi)
+                .putFloat("uiMin", (float) master.uiMinUs)
+                .putFloat("uiMax", (float) master.uiMaxUs)
+                .putFloat("qUs", (float) master.qUs)
+                .putFloat("rateWin", (float) master.rateWinS)
                 .putBoolean("tlOn", tlOn)
                 .putInt("tlAe", tlAeMode)
                 .putString("tlInterval", tlIntervalEdit != null ? tlIntervalEdit.getText().toString() : "10")
@@ -2947,6 +3058,18 @@ public class SyncActivity extends Activity {
         // rule still applies)
         double need = Float.isNaN(dark) || master.nightOut >= 0 ? 1 : DARK_TARGET / Math.max(dark, 1e-5);
         int nNoise = noiseFrames();
+        StringBuilder dbg = new StringBuilder();       // DEVELOPMENT (dev02): why this plan
+        dbg.append(String.format(Locale.US, "own dark %.5f, light %.0f (exp %d x ISO %d)",
+                syncCamera != null ? syncCamera.rawDark : Float.NaN, master.exposureNs / 1e6 * master.iso,
+                master.exposureNs, master.iso));
+        for (MasterNode.ClientInfo c : aeClients()) {
+            dbg.append(String.format(Locale.US, "; %s dark %.5f at light %.0f -> %.5f", c.name, c.rawDark,
+                    c.aeLight / 1e6, c.aeLight > 0 ? c.rawDark * master.exposureNs * (double) master.iso / c.aeLight
+                            : Double.NaN));
+        }
+        dbg.append(String.format(Locale.US, "; joint dark %.5f -> need x%.2f; noise frames %d (ISO need %.0f); night %d",
+                dark, need, nNoise, aeIsoNeed, master.nightOut));
+        PhotoBurst.planDebug = dbg.toString();
         if (need < 2) {
             if (nNoise >= 2) {
                 // NOISE RULE (item 19): a dim but flat scene - N frames like the reference, averaged
@@ -3003,6 +3126,8 @@ public class SyncActivity extends Activity {
         double missing = need / Math.max(1, got);
         int nNight = 1;
         String why = "";
+        PhotoBurst.planDebug += String.format(Locale.US, "; longer frames give x%.2f, missing x%.2f, eMax %d isoMax %d",
+                got, missing, eMax, isoMax);
         if (hm == PhotoBurst.MODE_AUTO && lastE >= eMax && lastI >= isoMax && missing > 1.3) {
             nNight = (int) Math.max(2, Math.min(NIGHT_MAX, Math.ceil(missing)));
             why = "too dark";
@@ -3100,6 +3225,15 @@ public class SyncActivity extends Activity {
         master.cbr = sp.getBoolean("cbr", false);
         master.previewW = PREVIEW_W[previewIdx(sp.getInt("previewW", 1920))];
         master.fillLost = sp.getBoolean("fillLost", false);
+        // V0.108: a new key, so every phone starts with P + rate (2); classic (0) only when chosen. The test
+        // values of the PI / q / rate fields (removed) are back at their defaults.
+        master.syncCtrl = sp.getInt("syncCtrl108", 2) == 0 ? 0 : 2;
+        master.piKp = 30;
+        master.piKi = 1000;
+        master.uiMinUs = -10;
+        master.uiMaxUs = 10;
+        master.qUs = 0;
+        master.rateWinS = 30;
         tlOn = sp.getBoolean("tlOn", false);
         tlAeMode = Math.max(0, Math.min(1, sp.getInt("tlAe", 0)));
         if (tlIntervalEdit != null) tlIntervalEdit.setText(sp.getString("tlInterval", "10"));
@@ -3530,6 +3664,10 @@ public class SyncActivity extends Activity {
             items.add(new String[]{"Lens " + curLens.shortLabel() + (ownLens >= 0 ? " (own)" : ""), "lensOwn"});
         }
         setChips(bottomBar, bottomChips, items, false);
+    }
+
+    private static String fmtDiv(double v) {
+        return v == Math.rint(v) ? String.valueOf((long) v) : String.valueOf(v);
     }
 
     private static double parse(EditText e, double fallback) {

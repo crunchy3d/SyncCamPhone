@@ -16,6 +16,71 @@ final class DngPatch {
 
     static final int TAG_SUBIFDS = 330, TAG_BLACK = 50714, TAG_WHITE = 50717;
 
+    /**
+     * 2026-11-29 (dev03): sets the BlackLevel (per CFA position, count 1 or 4) and WhiteLevel tags to the
+     * frame's real levels (RawLevels): DngCreator writes the characteristics, wrong on the Pixel 10 Pro.
+     * Returns the number of patched tags (2 expected).
+     */
+    static int setLevels(String path, float[] black, int white) throws IOException {
+        int patched = 0;
+        try (RandomAccessFile f = new RandomAccessFile(path, "rw")) {
+            byte[] h = new byte[8];
+            f.readFully(h);
+            boolean le;
+            if (h[0] == 'I' && h[1] == 'I') le = true;
+            else if (h[0] == 'M' && h[1] == 'M') le = false;
+            else throw new IOException("not a TIFF/DNG");
+            ArrayDeque<Long> todo = new ArrayDeque<>();
+            HashSet<Long> seen = new HashSet<>();
+            todo.add(u32(h, 4, le));
+            while (!todo.isEmpty()) {
+                long ifd = todo.poll();
+                if (ifd == 0 || !seen.add(ifd) || ifd >= f.length()) continue;
+                f.seek(ifd);
+                byte[] c = new byte[2];
+                f.readFully(c);
+                int n = u16(c, 0, le);
+                byte[] e = new byte[12 * n + 4];
+                f.readFully(e);
+                for (int i = 0; i < n; i++) {
+                    int o = 12 * i;
+                    int tag = u16(e, o, le), type = u16(e, o + 2, le);
+                    long count = u32(e, o + 4, le);
+                    int size = type == 3 ? 2 : type == 4 ? 4 : type == 5 ? 8 : type == 13 ? 4 : 0;
+                    boolean inline = size * count <= 4;
+                    long at = inline ? ifd + 2 + o + 8 : u32(e, o + 8, le);
+                    if (tag == TAG_SUBIFDS && (type == 4 || type == 13)) {
+                        if (inline) {
+                            todo.add(u32(e, o + 8, le));
+                        } else {
+                            byte[] v = read(f, at, 4 * (int) count);
+                            for (int k = 0; k < count; k++) todo.add(u32(v, 4 * k, le));
+                        }
+                    } else if (tag == TAG_BLACK || tag == TAG_WHITE) {
+                        if (size == 0 || type == 13) throw new IOException("level tag type " + type);
+                        byte[] v = read(f, at, size * (int) count);
+                        for (int k = 0; k < count; k++) {
+                            double val = tag == TAG_WHITE ? white : black[k % 4];
+                            if (type == 3) {
+                                put16(v, 2 * k, (int) Math.round(val), le);
+                            } else if (type == 4) {
+                                put32(v, 4 * k, Math.round(val), le);
+                            } else {                                 // RATIONAL: numerator over the denominator
+                                long den = Math.max(1, u32(v, 8 * k + 4, le));
+                                put32(v, 8 * k, Math.round(val * den), le);
+                            }
+                        }
+                        f.seek(at);
+                        f.write(v);
+                        patched++;
+                    }
+                }
+                todo.add(u32(e, 12 * n, le));                        // next IFD
+            }
+        }
+        return patched;
+    }
+
     /** Returns the number of patched tags (2 expected). */
     static int scaleLevels(String path, int scale) throws IOException {
         int patched = 0;

@@ -48,6 +48,46 @@ final class CameraNode {
     volatile int iso;
     volatile String refId = "";
     volatile PhaseAligner.Ref ref;
+    private PhaseAligner.Ref pendingRef;
+    private long pendingRefMs;
+
+    /**
+     * 2026-11-29: at an HDR photo the CONTROL once sent a grid 785 us off (corrected 0.7 s later); the camera
+     * followed it and back. A grid that disagrees with the current one by > 100 us is used only after it has
+     * been repeated for 1.5 s (STATE is resent continuously).
+     */
+    private void acceptRef(PhaseAligner.Ref n) {
+        PhaseAligner.Ref cur = ref;
+        long nowMs = SystemClock.elapsedRealtime();
+        if (n == null || cur == null || gridDiff(cur, n) <= 100_000) {
+            ref = n;
+            pendingRef = null;
+            return;
+        }
+        if (pendingRef == null || gridDiff(pendingRef, n) > 100_000) {
+            pendingRef = n;
+            pendingRefMs = nowMs;
+            logEvent("grid jump " + Math.round(gridSigned(cur, n) / 1e3) + " us held");
+        } else if (nowMs - pendingRefMs >= 1500) {
+            ref = n;
+            pendingRef = null;
+            logEvent("grid jump accepted");
+        }
+    }
+
+    private static double gridSigned(PhaseAligner.Ref a, PhaseAligner.Ref b) {
+        double p = a.period > 0 ? a.period : b.period;
+        if (p <= 0) return 0;
+        double d = (double) (b.t0 - a.t0);
+        return d - p * Math.rint(d / p);
+    }
+
+    private static double gridDiff(PhaseAligner.Ref a, PhaseAligner.Ref b) {
+        // 2026-11-29: was > 1 us, which also held normal grids while the period estimate settled at the start;
+        // only a different frame rate is a real change
+        if (Math.abs(a.period - b.period) > 100_000) return Double.MAX_VALUE;
+        return Math.abs(gridSigned(a, b));
+    }
     volatile long lastStateMs;
     volatile int captureSeq = -1, captureSeconds;
     volatile long asymNs;                     // Wi-Fi asymmetry correction from the master
@@ -90,6 +130,11 @@ final class CameraNode {
     volatile int remoteMode;                  // item 20: remote trigger of another camera app
     volatile int lens;                        // the master's lens (Lenses kind)
     volatile boolean fillLost;                // fill lost video frames (STATE 57)
+    volatile int syncCtrl;                    // DEVELOPMENT (#46): 0 classic, 1 PI (STATE 58), divisors 59 / 60
+    volatile double piKp = 30, piKi = 1000;
+    volatile double uiMinUs = -10, uiMaxUs = 10;     // STATE 61 / 62
+    volatile double qUs;                             // STATE 63: line step of the frame duration, 0 = auto
+    volatile double rateWinS = 30;                   // STATE 64: P + rate window (s)
     volatile int previewW = 1920;             // preview width limit (STATE 56)
     volatile boolean cbr;                     // constant video bitrate
     volatile int timelapse;                   // 0, or the folder number of the running time-lapse
@@ -211,6 +256,12 @@ final class CameraNode {
      * Converts a local elapsedRealtime timestamp (ns) to master time (MIN_VALUE if unknown).
      * The ping offset is biased by the Wi-Fi delay asymmetry; asymNs (from the master) removes it.
      */
+    /** Rate of the master clock against ours (c1 of the conversion, dimensionless), 0 if unknown. */
+    double clockRate() {
+        double[] c = conversion;
+        return c == null ? 0 : c[1];
+    }
+
     long toMaster(long localNs) {
         double[] c = conversion;
         if (c == null) return Long.MIN_VALUE;
@@ -228,6 +279,7 @@ final class CameraNode {
     private static final long PRIOR_MAX_AGE_NS = 30L * 60 * 1_000_000_000L;
     private volatile double[] prior;          // {offsetNs at tc, drift (ns/ns), tc}
     private volatile String priorMaster = "";
+    private volatile String priorMasterName = "";     // the CONTROL phone's name (model + ANDROID_ID tail)
     private volatile long priorSavedNs;
     private long lastPriorSaveMs;
     volatile long clockErrNs = -1;            // uncertainty of the conversion in use (-1 = none)
@@ -240,6 +292,7 @@ final class CameraNode {
         prior = new double[]{Double.longBitsToDouble(p.getLong("a", 0)), Double.longBitsToDouble(p.getLong("b", 0)),
                 p.getLong("tc", 0)};
         priorMaster = p.getString("master", "");
+        priorMasterName = p.getString("masterName", "");
         priorSavedNs = saved;
         logEvent("clock prior loaded, age " + (now - saved) / 1_000_000_000L + " s");
     }
@@ -250,7 +303,8 @@ final class CameraNode {
         ctx.getSharedPreferences("clock", Context.MODE_PRIVATE).edit()
                 .putLong("a", Double.doubleToLongBits(r.offsetNs))
                 .putLong("b", Double.doubleToLongBits(r.driftPpm * 1e-6))
-                .putLong("tc", now).putLong("saved", now).putString("master", m.getHostAddress()).apply();
+                .putLong("tc", now).putLong("saved", now).putString("master", m.getHostAddress())
+                .putString("masterName", masterName).apply();
     }
 
     private void updateConversion() {
@@ -258,24 +312,47 @@ final class CameraNode {
         ClockEstimator.Result r = estimator.compute(now);
         double[] fit = r.valid && r.used >= 8 ? new double[]{r.offsetNs, r.driftPpm * 1e-6, now} : null;
         double[] pr = prior;
-        if (pr != null) {
+        // 2026-11-29: the prior was always dropped: at the start the master is only the guessed Wi-Fi gateway
+        // (192.168.88.1), the real CONTROL comes with its beacon <1 s later. Decide only once the beacon is
+        // there, and compare the CONTROL phone's name (stable), not its IP address (changes with the network).
+        if (pr != null && !masterName.isEmpty()) {
             InetAddress m = master;
-            boolean sameMaster = m != null && m.getHostAddress().equals(priorMaster);
+            boolean sameMaster = !priorMasterName.isEmpty() ? priorMasterName.equals(masterName)
+                    : m != null && m.getHostAddress().equals(priorMaster);
             double predicted = pr[0] + pr[1] * (now - pr[2]);
-            if (!sameMaster || (fit != null && Math.abs(fit[0] - predicted) > 2_000_000)) {
+            // 2026-11-29: a fit of the first ~0.2 s (8 slow pings, Wi-Fi waking up) disagreed by 9 ms and dropped
+            // a good prior: judge the disagreement only with a fit of >= 10 s
+            if (!sameMaster || (fit != null && r.windowS >= 10 && Math.abs(fit[0] - predicted) > 2_000_000)) {
                 logEvent("clock prior dropped (" + (sameMaster ? "disagrees by "
                         + Math.round((fit[0] - predicted) / 1e3) + " us" : "other master") + ")");
                 prior = pr = null;
             }
         }
         double ageS = (now - priorSavedNs) / 1e9;
-        long priorErr = (long) (20_000 + 0.2e-6 * ageS * 1e9);  // ~20 us + 0.2 ppm drift uncertainty
-        // keep the remembered fit until the fresh one is more precise (at most 2 min)
-        if (pr != null && (fit == null || r.windowS < 30
-                || (r.windowS < 120 && r.offsetErrNs > priorErr))) {
+        long priorErr = (long) (20_000 + 0.02e-6 * ageS * 1e9);  // ~20 us + 0.02 ppm (user: age slowly)
+        // 2026-11-28 (user): no hard switch from the remembered fit to the fresh one (the young fit jumped by
+        // up to 100 us and the PI moved the camera with it): both are combined, weighted by 1/uncertainty^2.
+        // The remembered one counts fully at first; its uncertainty grows with its age, so the fresh fit takes
+        // over smoothly as its window grows.
+        if (pr != null && fit == null) {
             conversion = pr;
             clockErrNs = priorErr;
             clockSource = "remembered";
+        } else if (pr != null) {
+            // 2026-11-29: the young fit claimed ~8 us after a few seconds but jumped by 80-130 us at 10 s; its
+            // real uncertainty is far larger while the window is short: + 30 us * 10 s / window
+            // 2026-11-29: scaled with the Wi-Fi quality: 30 us per 1 ms of the fastest round trip (min 30 us);
+            // with 3.5-5 ms round trips the fastest pings scattered by +-200 us and the young fit moved the clock
+            double young = Math.max(30_000, 0.03 * r.minRttNs) * 10 / Math.max(1, r.windowS);
+            double sf = Math.max(1_000, Math.hypot(r.offsetErrNs, young)), sp = Math.max(1_000, priorErr);
+            double wf = 1 / (sf * sf), wp = 1 / (sp * sp), w = wf + wp;
+            double offP = pr[0] + pr[1] * (now - pr[2]);
+            double off = (wp * offP + wf * fit[0]) / w;
+            double drift = (wp * pr[1] + wf * fit[1]) / w;
+            conversion = new double[]{off, drift, now};
+            clockErrNs = (long) (1 / Math.sqrt(w));
+            clockSource = String.format(java.util.Locale.US, "fit %d s + remembered %.0f%%",
+                    Math.round(r.windowS), 100 * wp / w);
         } else {
             conversion = fit;
             clockErrNs = fit == null ? -1 : (long) r.offsetErrNs;
@@ -327,7 +404,9 @@ final class CameraNode {
 
     private void receiveLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
-        byte[] buf = new byte[512];
+        // 2026-11-28: was 512 bytes. A STATE with an HDR plan + photo time grew past 512 on the Pixel 10 Pro:
+        // the cut message failed to parse, the state went stale and the camera stopped for good.
+        byte[] buf = new byte[8192];
         DatagramPacket p = new DatagramPacket(buf, buf.length);
         while (netActive) {
             DatagramSocket s = socket;
@@ -367,6 +446,7 @@ final class CameraNode {
                 }
             } catch (Exception e) {
                 if (!netActive) return;
+                android.util.Log.w("SyncCamera", "camera node: receive/parse failed", e);
                 SystemClock.sleep(20);   // socket replaced or closed during rebind
             }
         }
@@ -384,7 +464,7 @@ final class CameraNode {
         iso = Integer.parseInt(f[5]);
         align = "1".equals(f[6]);
         refId = f[7];
-        ref = "1".equals(f[8]) ? new PhaseAligner.Ref(Long.parseLong(f[9]), Double.parseDouble(f[10])) : null;
+        acceptRef("1".equals(f[8]) ? new PhaseAligner.Ref(Long.parseLong(f[9]), Double.parseDouble(f[10])) : null);
         captureSeconds = Integer.parseInt(f[12]);
         captureSeq = Integer.parseInt(f[11]);
         asymNs = Long.parseLong(f[13]);
@@ -430,6 +510,17 @@ final class CameraNode {
         sideWarn = f.length > 55 ? f[55] : "-";
         previewW = f.length > 56 ? Integer.parseInt(f[56]) : 1920;
         fillLost = f.length > 57 && "1".equals(f[57]);
+        syncCtrl = f.length > 58 ? Integer.parseInt(f[58]) : 0;               // DEVELOPMENT (#46)
+        if (f.length > 60) {
+            piKp = Double.parseDouble(f[59]);
+            piKi = Double.parseDouble(f[60]);
+        }
+        if (f.length > 62) {
+            uiMinUs = Double.parseDouble(f[61]);
+            uiMaxUs = Double.parseDouble(f[62]);
+        }
+        qUs = f.length > 63 ? Double.parseDouble(f[63]) : 0;
+        rateWinS = f.length > 64 ? Double.parseDouble(f[64]) : 30;
         lastStateMs = SystemClock.elapsedRealtime();
         Runnable np = onNewPhoto;
         if (np != null && photoSeq != prevPhotoSeq) np.run();
