@@ -25,7 +25,7 @@ from reportlab.platypus.tableofcontents import TableOfContents
 
 HERE = Path(__file__).resolve().parent
 IMG = HERE / 'img'
-OUT_BASE = 'SyncCamPhone_User_Manual_V0_107'
+OUT_BASE = 'SyncCamPhone_User_Manual_V0_108'
 LANGS = ['de', 'fr', 'nl', 'sl', 'zh', 'ja']
 TR = {}          # English -> translation of the current language
 SEEN = []        # English strings in build order (extract mode)
@@ -129,7 +129,7 @@ def set_fonts(lang):
 
 
 
-VERSION = 'Version V0.107 – November 2026'
+VERSION = 'Version V0.108 – November 2026'
 INK = colors.HexColor('#1F2933')
 ACCENT = colors.HexColor('#1F5A96')
 MUTED = colors.HexColor('#5F6B7A')
@@ -257,7 +257,7 @@ def on_page(c, doc):
     c.saveState()
     c.setFont(F(), 8.5)
     c.setFillColor(MUTED)
-    c.drawString(20 * mm, 12 * mm, t('SyncCamPhone V0.107 \u2013 User Manual'))
+    c.drawString(20 * mm, 12 * mm, t('SyncCamPhone V0.108 \u2013 User Manual'))
     c.drawRightString(190 * mm, 12 * mm, str(doc.page))
     c.setStrokeColor(RULE)
     c.setLineWidth(0.5)
@@ -279,7 +279,7 @@ def cover():
             P('Synchronised stereo photos and videos with Android phones', 'subtitle'), Spacer(1, 4 * mm),
             P('User Manual', 'subtitle'), Spacer(1, 12 * mm),
             pic('master_photo', width=150 * mm), Spacer(1, 30 * mm),
-            P('For Google Pixel 7a, Pixel 4 and Xreal Beam Pro', 'center'), P(VERSION, 'center'), Spacer(1, 4 * mm),
+            P('For Google Pixel 7a, Pixel 10 Pro, Pixel 4 and Xreal Beam Pro', 'center'), P(VERSION, 'center'), Spacer(1, 4 * mm),
             P('Damir Vrancic and Claude', 'center'), NextPageTemplate('page'), PageBreak()]
 
 
@@ -317,15 +317,17 @@ def ch_intro():
                   '<b>Remote trigger</b> (experimental): presses the shutter of Google Camera or the record '
                   'button of Blackmagic Camera on all phones at the same moment.']),
         P('What you need', 'h2'),
-        *bullets(['Two phones of the same model: <b>Google Pixel 7a</b> (recommended), <b>Pixel 4</b>, or '
-                  '<b>Xreal Beam Pro</b> (its left lens). Other phones: the app finds their lenses by itself; '
+        *bullets(['Two phones, best of the same model: <b>Google Pixel 7a</b> (recommended), <b>Pixel 10 Pro</b>, '
+                  '<b>Pixel 4</b>, or <b>Xreal Beam Pro</b> (its left lens). Other phones: the app finds their lenses by itself; '
                   '<b>Probe → Timing test</b> shows whether a phone can be synchronised.',
                   'A stereo bar or rig that holds both phones side by side, in landscape, at the same height.',
                   'For Astro and time-lapse: a stable tripod.',
                   'Wi-Fi: the CONTROL phone opens a hotspot and the camera phones connect to it. No internet is '
                   'needed.']),
-        tip('Use two phones of the same model and the same app version (shown on the start screen). Different '
-            'phone models have different lenses and timing and do not give good stereo pairs.'),
+        tip('Use the same app version on all phones (shown on the start screen). The best stereo pairs come from '
+            'two phones of the same model. Different models can be combined too and are synchronised just as well '
+            '(tested: Pixel 4 with Xreal Beam Pro), but their lenses differ, and the brightness of the two pictures '
+            'can differ considerably: the sensors are not equally sensitive at the same exposure and ISO.'),
     ]
 
 
@@ -364,6 +366,8 @@ def ch_start():
                    'camera</b>: <b>LEFT</b> or <b>RIGHT</b>. Seen from behind the phones, the left phone writes '
                    'files ending in <b>-l</b>, the right phone files ending in <b>-r</b>. Stereo software pairs '
                    'the files by these endings.'),
+                 P('The two buttons stand side by side like the phones: <b>LEFT</b> on the left, <b>RIGHT</b> on '
+                   'the right.'),
                  P('If two phones choose the same side, a <b>red note</b> on the CONTROL phone and on those '
                    'cameras names them for a few seconds ("Both RIGHT: … the file names will not pair"). It '
                    'is only a warning: a third camera may share a side on purpose.')]]],
@@ -655,6 +659,8 @@ def ch_settings():
                    ['Focus', '<b>auto</b>, manual', 'Manual: the distance in metres (Manual focus m).']],
                   [30, 52, 88])]
     out += [PageBreak(), pic('set_system', head='7.5 SYSTEM', width=125 * mm),
+            pic('set_system_sync', width=100 * mm,
+                caption='Further down in SYSTEM: Frame alignment and the Sync controller.'),
             table([['Setting', 'Choices (default)', 'Meaning'],
                    ['Standby after s', '<b>120</b> (min 10)', 'Time without use before the cameras switch off.'],
                    ['Photo JPEG', '<b>camera</b>, app (from YUV)', 'app: for phones whose camera JPEG disturbs '
@@ -672,6 +678,10 @@ def ch_settings():
                    ['Remote trigger', 'button', 'Chapter 8.'],
                    ['Sync test (LED)', 'Frame alignment, LED capture', 'Technical timing tests. Keep Frame '
                                                                        'alignment <b>On</b>.'],
+                   ['Sync controller', '<b>P + rate</b>, Classic (V0.107)', 'P + rate: steady frame alignment, '
+                                                                          'also between different phone models. '
+                                                                          'Classic: the controller of V0.107, kept '
+                                                                          'as an option.'],
                    ['Info', '', 'Table of all phones, clock graph and log (useful when something does not '
                                 'work).']],
                   [34, 52, 84])]

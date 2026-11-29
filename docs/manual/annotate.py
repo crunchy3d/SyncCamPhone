@@ -52,5 +52,7 @@ for n in ['set_photo', 'set_photo2', 'set_hdr2', 'set_video', 'set_look', 'set_s
     save(n, shot(n), crop=(1064, 0, 2400, 1080), width=1100)
 # start screen (landscape) and the position question
 save('start_screen', shot('start_screen'), crop=(100, 150, 2300, 1080), width=1400)
-save('position_dialog', shot('position_dialog'), crop=(520, 280, 1870, 870), width=900)
+save('position_dialog', shot('position_dialog'), crop=(540, 325, 1855, 830), width=900)
+# V0.108: the Sync controller choice (SYSTEM, Sync test section)
+save('set_system_sync', shot('set_system_sync'), crop=(1064, 0, 2400, 520), width=1100)
 print('ok')
