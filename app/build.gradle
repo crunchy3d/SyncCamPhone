@@ -8,10 +8,28 @@ android {
 
     defaultConfig {
         applicationId 'com.crunchy3d.synccamphone'
-        minSdk 26
+        minSdk 29          // 2026-12-02 (user): Android 10+ only; older phones get "not compatible" at install
         targetSdk 34
-        versionCode 108
-        versionName '0.108'
+        versionCode 109
+        versionName '0.109'
+    }
+
+    // V0.109 (user 2026-12-05): two versions from one source.
+    //   full - the official app: remote trigger + photo / video read permission (src/full/AndroidManifest.xml).
+    //   re   - restricted (Google Play rules, as inside 3DDualCam): only src/main. Own package, so it installs next
+    //          to the full app; name and title start with "RE_".
+    // APKs: app/build/outputs/apk/full/debug/app-full-debug.apk, app/build/outputs/apk/re/debug/app-re-debug.apk
+    flavorDimensions 'rights'
+    productFlavors {
+        full {
+            dimension 'rights'
+            manifestPlaceholders = [appLabel: 'SyncCamPhone']
+        }
+        re {
+            dimension 'rights'
+            applicationIdSuffix '.re'
+            manifestPlaceholders = [appLabel: 'RE_SyncCamPhone']
+        }
     }
 
     buildTypes {
