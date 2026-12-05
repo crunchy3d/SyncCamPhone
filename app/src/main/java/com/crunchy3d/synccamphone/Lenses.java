@@ -23,26 +23,40 @@ import java.util.Set;
 final class Lenses {
     private Lenses() {}
 
-    static final int MAIN = 0, WIDE = 1, TELE = 2, FRONT = 3;
-    static final String[] KIND_NAMES = {"Main", "Ultra-wide", "Telephoto", "Front"};
+    // V0.109 dev03 (#53): SECOND = a hidden second main camera (not in the public camera list, same focal length:
+    // Xreal Beam Pro camera 2 = the right lens; then the main lens is called "Left" and this one "Right")
+    static final int MAIN = 0, WIDE = 1, TELE = 2, FRONT = 3, SECOND = 4;
+    static final String[] KIND_NAMES = {"Main", "Ultra-wide", "Telephoto", "Front", "Right"};
+    private static final int[] ORDER = {MAIN, SECOND, WIDE, TELE, FRONT};
+
+    /** The same view for the lens-mismatch notes: Left (main) and Right (second main) differ on purpose. */
+    static boolean sameView(int a, int b) {
+        return a == b || ((a == MAIN || a == SECOND) && (b == MAIN || b == SECOND));
+    }
 
     static final class Lens {
         int kind;
         String cameraId;
         float zoom = 1f;          // CONTROL_ZOOM_RATIO on that camera (1 = none)
-        float factor = 1f;        // field of view relative to the main lens (shown as "0.5x")
+        float factor = 1f;
+        float maxZoom;            // dev05: the camera's highest zoom ratio (telephoto zoom search), 0 = none        // field of view relative to the main lens (shown as "0.5x")
         boolean ok = true;
         String reason = "";
         // zoom lens inside a logical camera: the physical sensor that must deliver its frames (the
         // driver may refuse to switch, e.g. Pixel 7a ultra-wide with full-size photo streams)
         String expectPhysical;
+        // dev05: every physical camera with that lens's focal length (its crop modes too: Pixel 10 Pro tele 4 + 6)
+        final java.util.Set<String> expectIds = new java.util.HashSet<>();
+        String name;              // dev03: "Left" / "Right" on a phone with a second main camera
 
         String label() {
+            if (name != null) return name + " " + factorText(factor);
             if (kind == FRONT) return "Front";
             return KIND_NAMES[kind] + " " + factorText(factor);
         }
 
         String shortLabel() {
+            if (name != null) return name.charAt(0) + " " + factorText(factor);
             return kind == FRONT ? "Front" : factorText(factor);
         }
     }
@@ -64,6 +78,22 @@ final class Lenses {
         if (Float.isNaN(f) || s == null) return f;
         double diag = Math.hypot(s.getWidth(), s.getHeight());
         return (float) (f * 43.27 / diag);
+    }
+
+    private static float area(CameraCharacteristics c) {
+        android.util.SizeF s = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+        return s == null ? Float.NaN : s.getWidth() * s.getHeight();
+    }
+
+    /** dev05: the physical cameras of the logical camera mc with the focal length of pid (same lens). */
+    private static void sameLens(CameraManager cm, CameraCharacteristics mc, String pid, Lens l) throws Exception {
+        l.expectPhysical = pid;
+        float f = focal(cm.getCameraCharacteristics(pid));
+        for (String q : mc.getPhysicalCameraIds()) {
+            float fq = focal(cm.getCameraCharacteristics(q));
+            if (!Float.isNaN(fq) && Math.abs(fq - f) < 0.1f * f) l.expectIds.add(q);
+        }
+        l.expectIds.add(pid);
     }
 
     private static String syncProblem(CameraCharacteristics c) {
@@ -100,13 +130,15 @@ final class Lenses {
                     Lens w = lens(WIDE, mainId, zr.getLower(), zr.getLower(), mc);
                     if (android.os.Build.VERSION.SDK_INT >= 28) {      // the shortest focal length
                         float mf = Float.MAX_VALUE;
+                        String wid = null;
                         for (String pid : mc.getPhysicalCameraIds()) {
                             float f = focal(cm.getCameraCharacteristics(pid));
                             if (!Float.isNaN(f) && f < mf) {
                                 mf = f;
-                                w.expectPhysical = pid;
+                                wid = pid;
                             }
                         }
+                        if (wid != null) sameLens(cm, mc, wid, w);
                     }
                     out.add(w);
                     haveWide = true;
@@ -121,6 +153,16 @@ final class Lenses {
                         // a real telephoto has its own focal length; the same focal length with a
                         // smaller sensor area is the main sensor's crop mode (Pixel 7a camera 4: 2x)
                         if (Math.abs(focal(pc) - mainF) < 0.1f * mainF) continue;
+                        // dev05: a crop mode of another lens (same focal length, smaller sensor: Pixel 10 Pro
+                        // camera 6 = the telephoto's centre, ~9x) is not a lens of its own
+                        float fp = focal(pc), ap = area(pc);
+                        boolean crop = false;
+                        for (String q : phys) {
+                            if (q.equals(pid)) continue;
+                            CameraCharacteristics qc = cm.getCameraCharacteristics(q);
+                            if (Math.abs(focal(qc) - fp) < 0.1f * fp && area(qc) > 1.1f * ap) crop = true;
+                        }
+                        if (crop) continue;
                         float r = equiv(pc) / mainEq;                                  // 35 mm equivalent
                         if (!Float.isNaN(r) && r > 1.4f && r > best) {
                             best = r;
@@ -128,9 +170,12 @@ final class Lenses {
                         }
                     }
                     if (best > 0) {
-                        float z = Math.min(zr.getUpper(), best);
+                        // dev05: the driver changes to the telephoto sensor at its nominal factor (Pixel 10 Pro:
+                        // field of view 4.51x, zoom 4.5 = main sensor, 5.0 = telephoto) -> the next whole factor
+                        float z = Math.min(zr.getUpper(), Math.max(best, (float) Math.ceil(best - 0.1f)));
                         Lens tl = lens(TELE, mainId, z, z, mc);
-                        tl.expectPhysical = bestId;
+                        tl.maxZoom = zr.getUpper();
+                        sameLens(cm, mc, bestId, tl);
                         out.add(tl);
                         haveTele = true;
                     }
@@ -150,6 +195,40 @@ final class Lenses {
                         out.add(lens(TELE, id, 1f, r, c));
                         haveTele = true;
                     }
+                }
+            }
+            // dev03 (#53): a hidden back camera (opens by ID only) with the main lens's focal length and sensor
+            if (mainId != null) {
+                java.util.List<String> pub = java.util.Arrays.asList(cm.getCameraIdList());
+                // dev06: the sensors inside a public (logical) camera are not a second lens (Pixel 10 Pro: physical
+                // camera 2 = its own main sensor); only a camera outside all of them (Beam Pro camera 2) is
+                java.util.Set<String> inside = new java.util.HashSet<>();
+                if (android.os.Build.VERSION.SDK_INT >= 28) {
+                    for (String id : pub) inside.addAll(cm.getCameraCharacteristics(id).getPhysicalCameraIds());
+                }
+                CameraCharacteristics mc = cm.getCameraCharacteristics(mainId);
+                float mf = focal(mc), me = equiv(mc);
+                for (int i = 0; i < 10; i++) {
+                    String id = Integer.toString(i);
+                    if (pub.contains(id) || inside.contains(id)) continue;
+                    CameraCharacteristics c;
+                    try {
+                        c = cm.getCameraCharacteristics(id);
+                    } catch (Exception e) {
+                        continue;
+                    }
+                    Integer facing = c.get(CameraCharacteristics.LENS_FACING);
+                    if (facing == null || facing != CameraMetadata.LENS_FACING_BACK) continue;
+                    if (CameraInfo.has(c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                            CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)) continue;
+                    float f = focal(c), e = equiv(c);
+                    if (Float.isNaN(f) || Math.abs(f - mf) > 0.1f * mf) continue;
+                    if (!Float.isNaN(e) && !Float.isNaN(me) && Math.abs(e - me) > 0.1f * me) continue;
+                    Lens r = lens(SECOND, id, 1f, 1f, c);
+                    r.name = "Right";
+                    for (Lens l : out) if (l.kind == MAIN) l.name = "Left";
+                    out.add(r);
+                    break;
                 }
             }
             if (frontId != null) out.add(lens(FRONT, frontId, 1f, 1f, cm.getCameraCharacteristics(frontId)));
@@ -178,7 +257,7 @@ final class Lenses {
     /** The usable lenses (order: main, ultra-wide, telephoto, front). */
     static List<Lens> usable(List<Lens> list) {
         List<Lens> u = new ArrayList<>();
-        for (int k = 0; k < KIND_NAMES.length; k++) {
+        for (int k : ORDER) {
             Lens l = find(list, k);
             if (l != null) u.add(l);
         }

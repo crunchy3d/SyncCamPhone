@@ -42,6 +42,8 @@ final class SyncNet {
     //                   fraction)|rawDark (33)|rawMedian (34)|awb (35: own AWB gains r;ge;go;b or -)
     //                   - joint AE / white balance: the master combines all phones' measurements
     //                   |lens (36: Lenses kind this camera uses now, -1 = unknown)
+    //                   ... |clash (42, dev11: last file name Android had to rename on that phone,
+    //                   "3D_img_0005-r.jpg -> 3D_img_0005-r (1).jpg", or -)
     static final String STATUS = "STATUS";
     static final int STATUS_FIELDS = 26;
     // master -> camera: STATE|seq|running|periodNs|exposureNs|iso|align|refId|refValid|refT0|refPeriodNs

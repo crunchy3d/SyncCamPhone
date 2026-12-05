@@ -145,6 +145,7 @@ final class CameraNode {
     volatile float focusTapD;
     volatile int focusTapSharp;
     volatile String vidMissing = "-";       // item 41: "#5 1 frame missing at 0:07.2" (STATUS 40)
+    volatile long tsOffsetUs;               // V0.109: this phone's timestamp offset (STATUS 41, Info table)
     volatile int lensInUse = -1;              // the lens this camera uses (sent in STATUS 36)
 
     /** The format the user chose (the AE meters for it). */
@@ -600,10 +601,11 @@ final class CameraNode {
                 a != null ? a.steps : 0, a != null && a.aligned ? 1 : 0,
                 led != null ? led.progressS() : -1, led != null ? led.ledY : -1, led != null ? led.peak : 0,
                 recFrames, photoSeqDone, photoErrNs,
-                Downloads.side, Math.max(maxImg, photoSeqDone), maxVid,
+                Downloads.side, Math.max(Math.max(maxImg, photoSeqDone), Downloads.clashImg),
+                Math.max(maxVid, Downloads.clashVid),
                 aeSeq, Double.isNaN(aeRatio) ? 1.0 : aeRatio, aeLight, aeClip,
                 Float.isNaN(rawDark) ? -1f : rawDark, Float.isNaN(rawMedian) ? -1f : rawMedian, SyncNet.join(awb),
-                lensInUse, focusSeq, focusTapD, focusTapSharp, vidMissing);
+                lensInUse, focusSeq, focusTapD, focusTapSharp, vidMissing, tsOffsetUs, Downloads.clash);
         s.send(new DatagramPacket(out, out.length, m, SyncNet.PORT));
     }
 

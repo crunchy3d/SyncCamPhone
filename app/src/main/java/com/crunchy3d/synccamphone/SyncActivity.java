@@ -43,6 +43,15 @@ public class SyncActivity extends Activity {
     private final PhaseAligner aligner = new PhaseAligner();
     private LedCapture led;                   // LED detection / capture on the local camera
     private int seenCaptureSeq = -1;
+    private long ledPendingSinceMs;           // V0.109: LED stream requested but not there -> give up after 10 s
+    /**
+     * V0.109 (#48): this phone's timestamp offset, + = its pictures are really LATER than its SENSOR_TIMESTAMPs
+     * say (a fixed delay of the camera HAL, e.g. Pixel 8a vs Beam Pro 5.6 ms, measured with a rotating LED).
+     * Added to all frame times of this phone (alignment, photo / video frame choice). Stored on the phone.
+     */
+    private volatile long tsOffsetNs;
+    private EditText tsOffsetEdit;
+    static final double TS_OFFSET_MAX_MS = 50;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private TextView header, table, logView, syncView;
@@ -233,9 +242,15 @@ public class SyncActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         RemoteTrigger.appCtx = getApplicationContext();
         role = getIntent().getIntExtra(EXTRA_ROLE, ROLE_CAMERA);
+        tsOffsetNs = Math.round(getSharedPreferences("device", MODE_PRIVATE).getFloat(tsKey(Lenses.MAIN), 0f) * 1e6);
         Downloads.side = Math.max(0, Math.min(2, getIntent().getIntExtra(EXTRA_SIDE, Downloads.SIDE_MONO)));
         lenses = Lenses.detect(getSystemService(CameraManager.class));
         curLens = Lenses.find(lenses, Lenses.MAIN);
+        Lenses.Lens tele = Lenses.find(lenses, Lenses.TELE);       // dev05: the zoom found earlier on this phone
+        if (tele != null) {
+            float tz = getSharedPreferences("device", MODE_PRIVATE).getFloat("teleZoom_" + tele.cameraId, 0f);
+            if (tz >= tele.zoom && tz <= tele.maxZoom) tele.zoom = tz;
+        }
         String cameraId = curLens != null ? curLens.cameraId : "0";
         try {
             camChars = getSystemService(CameraManager.class).getCameraCharacteristics(cameraId);
@@ -250,6 +265,7 @@ public class SyncActivity extends Activity {
         try {
             if (role == ROLE_CAMERA) {
                 camera = new CameraNode(this);
+                camera.tsOffsetUs = Math.round(tsOffsetNs / 1e3);
             // a new photo is started at once (zero-lag burst: the ring holds only ~0.27 s)
             camera.onNewPhoto = () -> ui.post(() -> checkPhoto(camera.photoSeq, camera.photoTime, camera.running));
                 camera.aligner = aligner;
@@ -270,6 +286,7 @@ public class SyncActivity extends Activity {
             header.setText("Network error: " + e.getMessage());
         }
         // highest 3D_/2D_ file numbers on this phone: the master continues after the highest of all
+        Downloads.clash = "-";                           // dev11: the note of a former session is not repeated
         final MasterNode mn0 = master;
         final CameraNode cn0 = camera;
         new Thread(() -> {
@@ -284,7 +301,7 @@ public class SyncActivity extends Activity {
             }
         }, "scan-numbers").start();
         if (syncCamera != null) {
-            LedCapture.Clock clock = camera != null ? camera::toMaster : t -> t;
+            LedCapture.Clock clock = frameClock();
             led = new LedCapture(this, SyncNet.deviceName(this), clock);
             syncCamera.analyzer = led;
             if (camera != null) camera.led = led;
@@ -343,7 +360,7 @@ public class SyncActivity extends Activity {
         long expNs = syncCamera.frameExposureNs;
         // 2026-11-29: the timestamp cleaning (FrameClock) was removed again (user): with displaced timestamps
         // lasting longer than its 30 frames it turned a slow disturbance into a jump of up to 500 us
-        long pts = timestampNs + expNs;
+        long pts = timestampNs + expNs + tsOffsetNs;      // V0.109: + this phone's timestamp offset
         if (master != null) {
             // master's own camera: master time = local time; it is the reference, never steers
             master.gridShiftNs = expNs;
@@ -444,13 +461,79 @@ public class SyncActivity extends Activity {
      * own sensor. Pixel 7a: the ultra-wide works in video, but with the full-size photo streams the
      * driver stays on the main sensor (2026-11-20) -> Main is used in that mode, with a note.
      */
+    private long lensOffSinceMs;                     // dev05: since when the frames come from another sensor
+    private String lensOffNoted = "";
+
+    // dev05: the zoom at which this phone's driver really uses the telephoto sensor is searched once: from the
+    // whole factor above the field of view in steps of 0.25 (up to +1.5) until the frames come from it; found ->
+    // remembered on this phone (prefs "device"/"teleZoom_<camera>"); not found (subject too close / too dark)
+    // -> back to the start value, searched again at the next start
+    static final float TELE_STEP = 0.25f, TELE_MAX_EXTRA = 1.5f;
+    private float teleStartZoom = Float.NaN;
+    private boolean teleSearchDone;
+
+    /** True while the search is still running (a new zoom was set or is being tried). */
+    private boolean teleSearch(Lenses.Lens l, String active) {
+        if (teleSearchDone || l.maxZoom <= 0) return false;
+        if (Float.isNaN(teleStartZoom)) teleStartZoom = l.zoom;
+        float next = l.zoom + TELE_STEP;
+        if (next > teleStartZoom + TELE_MAX_EXTRA + 1e-3f || next > l.maxZoom + 1e-3f) {
+            teleSearchDone = true;
+            if (master != null) master.log.add("Telephoto: no zoom up to " + l.zoom + " used the telephoto sensor (now "
+                    + active + "): back to " + teleStartZoom);
+            l.zoom = teleStartZoom;
+            return true;
+        }
+        if (master != null) master.log.add("Telephoto: zoom " + l.zoom + " -> frames from sensor " + active
+                + ", trying " + next);
+        l.zoom = next;
+        lensOffSinceMs = 0;
+        return true;
+    }
+
+    /** dev05: the telephoto sensor delivers at this zoom: remember it (first time) and end the search. */
+    private void teleFound(Lenses.Lens l) {
+        if (teleSearchDone) return;
+        teleSearchDone = true;
+        if (!Float.isNaN(teleStartZoom) && l.zoom != teleStartZoom && master != null) {
+            master.log.add("Telephoto: the telephoto sensor delivers from zoom " + l.zoom + " (remembered)");
+        }
+        getSharedPreferences("device", MODE_PRIVATE).edit().putFloat("teleZoom_" + l.cameraId, l.zoom).apply();
+    }
+
     private void checkLensInUse() {
         Lenses.Lens l = curLens;
-        if (l == null || l.expectPhysical == null || syncCamera == null || !syncCamera.isStreaming()) return;
-        if (syncCamera.lookFrames < 30) return;
+        if (l == null || l.expectPhysical == null || syncCamera == null || !syncCamera.isStreaming()) {
+            lensOffSinceMs = 0;
+            return;
+        }
+        if (syncCamera.lookFrames < 30) {
+            lensOffSinceMs = 0;
+            return;
+        }
         String a = syncCamera.activePhysicalId;
-        if (a == null || a.equals(l.expectPhysical)) return;
+        // dev05: any sensor mode of that lens counts (Pixel 10 Pro telephoto: camera 4 or its crop 6)
+        if (a == null || a.equals(l.expectPhysical) || l.expectIds.contains(a)) {
+            lensOffSinceMs = 0;
+            if (a != null && l.kind == Lenses.TELE) teleFound(l);
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        if (lensOffSinceMs == 0) lensOffSinceMs = now;
         String mode = lensPhoto ? "photo" : "video";
+        if (l.kind == Lenses.TELE && teleSearch(l, a)) return;
+        if (now - lensOffSinceMs < 4000) return;          // dev05: a short change of sensor is not a refusal
+        if (l.kind == Lenses.TELE) {
+            // dev05: Pixels use the main sensor's centre for the telephoto view when the subject is too close or
+            // too dark: same framing, same timing -> keep the lens, note it once per session and mode
+            if (!lensOffNoted.equals(mode)) {
+                lensOffNoted = mode;
+                showWarnNote("Telephoto: the camera uses the main sensor now (subject too close or too dark)");
+                if (master != null) master.log.add("Telephoto: frames from sensor " + a + " (main sensor crop) in "
+                        + mode + " mode");
+            }
+            return;
+        }
         if (lensBlocked.add(l.kind + "/" + mode)) {
             showRedNote(Lenses.KIND_NAMES[l.kind] + " not available in " + mode + " mode on this phone"
                     + " - Main used (" + (lensPhoto ? "video" : "photo") + " mode: try there)");
@@ -460,6 +543,8 @@ public class SyncActivity extends Activity {
     }
 
     private String lensName(int kind) {
+        Lenses.Lens own = Lenses.find(lenses, kind);
+        if (own != null && own.name != null) return own.name;
         return kind >= 0 && kind < Lenses.KIND_NAMES.length ? Lenses.KIND_NAMES[kind] : "?";
     }
 
@@ -489,6 +574,25 @@ public class SyncActivity extends Activity {
     }
 
     /** Red note for a few seconds after a lens change when a camera's lens differs from the master's. */
+    // dev07: the "Different lens" note only when the difference still exists 3 s after the last change (a camera
+    // phone reports its old lens for ~1 s while it restarts with the new one: users saw a false red note)
+    static final long LENS_NOTE_DELAY_MS = 3000;
+    private long lensSigSinceMs;
+    private boolean lensSigNoted;
+
+    /** True once per lens state, when it differs and has lasted LENS_NOTE_DELAY_MS. */
+    private boolean lensNoteDue(String sig, boolean differs) {
+        long now = SystemClock.elapsedRealtime();
+        if (!sig.equals(lensSig)) {
+            lensSig = sig;
+            lensSigSinceMs = now;
+            lensSigNoted = false;
+        }
+        if (!differs || lensSigNoted || now - lensSigSinceMs < LENS_NOTE_DELAY_MS) return false;
+        lensSigNoted = true;
+        return true;
+    }
+
     private void checkLensMismatch() {
         if (master != null) {
             int ml = lensFor(master.lens).kind;          // the lens really used (Main where it does not work)
@@ -497,25 +601,19 @@ public class SyncActivity extends Activity {
             for (MasterNode.ClientInfo c : master.clients.values()) {
                 if (c.lost || c.lens < 0) continue;
                 sig.append(',').append(c.id).append('=').append(c.lens);
-                if (c.lens != ml) {
+                if (!Lenses.sameView(c.lens, ml)) {
                     diff.append(diff.length() > 0 ? "\n" : "").append(c.name.replace("Pixel 7a ", "")).append(": ")
                             .append(lensName(c.lens)).append(" (CONTROL: ").append(lensName(ml)).append(')');
                 }
             }
             String s = sig.toString();
-            if (!s.equals(lensSig)) {
-                lensSig = s;
-                if (diff.length() > 0) showRedNote("Different lens\n" + diff);
-            }
+            if (lensNoteDue(s, diff.length() > 0)) showRedNote("Different lens\n" + diff);
         } else if (camera != null && curLens != null) {
             int ml = lensFor(camera.lens).kind;          // the master's lens as it works on this phone
             String s = ml + "/" + curLens.kind;
-            if (!s.equals(lensSig)) {
-                lensSig = s;
-                if (curLens.kind != ml) {
-                    showRedNote("Lens " + lensName(curLens.kind) + " - the CONTROL phone uses " + lensName(camera.lens)
-                            + (Lenses.find(lenses, camera.lens) == null ? " (not on this phone)" : ""));
-                }
+            if (lensNoteDue(s, !Lenses.sameView(curLens.kind, ml))) {
+                showRedNote("Lens " + lensName(curLens.kind) + " - the CONTROL phone uses " + lensName(camera.lens)
+                        + (Lenses.find(lenses, camera.lens) == null ? " (not on this phone)" : ""));
             }
         }
     }
@@ -548,7 +646,11 @@ public class SyncActivity extends Activity {
         checkLensInUse();
         Lenses.Lens lens = wantedLens();
         if (lens != null && lens != curLens) {
+            saveTsOffset();                              // dev03 (#53): the offset belongs to the lens
             curLens = lens;
+            loadTsOffset();
+            lensOffSinceMs = 0;                          // dev05
+            lensOffNoted = "";
             try {
                 camChars = getSystemService(CameraManager.class).getCameraCharacteristics(lens.cameraId);
             } catch (Exception ignored) {
@@ -1165,6 +1267,60 @@ public class SyncActivity extends Activity {
 
     private boolean astroSelected() {
         return master.photoMode && master.photoFormat == 3 && master.hdrMode == PhotoBurst.MODE_ASTRO;
+    }
+
+    // ---- V0.109 dev04 (#51): hardware keys as the shutter of the CONTROL ----
+    private boolean hwKeys;
+    private long lastHwKeyMs;
+
+    private static boolean isShutterKey(int code) {
+        switch (code) {
+            case android.view.KeyEvent.KEYCODE_VOLUME_UP:
+            case android.view.KeyEvent.KEYCODE_VOLUME_DOWN:
+            case android.view.KeyEvent.KEYCODE_CAMERA:
+            case android.view.KeyEvent.KEYCODE_HEADSETHOOK:
+            case android.view.KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+            case android.view.KeyEvent.KEYCODE_MEDIA_PLAY:
+            case android.view.KeyEvent.KEYCODE_ENTER:
+            case android.view.KeyEvent.KEYCODE_NUMPAD_ENTER:
+            case android.view.KeyEvent.KEYCODE_SPACE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent ev) {
+        int code = ev.getKeyCode();
+        if (master == null || !hwKeys || code == android.view.KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(ev);
+        boolean typing = getCurrentFocus() instanceof EditText;
+        boolean textKey = code == android.view.KeyEvent.KEYCODE_ENTER || code == android.view.KeyEvent.KEYCODE_SPACE
+                || code == android.view.KeyEvent.KEYCODE_NUMPAD_ENTER;
+        String name = android.view.KeyEvent.keyCodeToString(code).replace("KEYCODE_", "");
+        if (!isShutterKey(code) || (typing && textKey)) {
+            if (ev.getAction() == android.view.KeyEvent.ACTION_DOWN && ev.getRepeatCount() == 0 && !typing) {
+                master.log.add("key " + name + " (" + code + "): not a shutter key");
+            }
+            return super.dispatchKeyEvent(ev);
+        }
+        if (ev.getAction() != android.view.KeyEvent.ACTION_DOWN) return true;     // key up: consumed
+        if (ev.getRepeatCount() > 0) return true;                                // held key: no repeats
+        long ageMs = Math.max(0, SystemClock.uptimeMillis() - ev.getEventTime());
+        long now = SystemClock.elapsedRealtime();
+        String why = null;
+        if (now - lastHwKeyMs < 300) why = "double press";
+        else if (!master.running && !master.record) why = "cameras not running";
+        lastHwKeyMs = now;
+        if (why != null) {
+            master.log.add("key " + name + ": ignored (" + why + ")");
+            return true;
+        }
+        master.log.add("key " + name + " -> shutter (event " + ageMs + " ms old"
+                + (ev.getDeviceId() > 0 && ev.getDevice() != null ? ", " + ev.getDevice().getName() : "") + ")");
+        shutterDownNs = SystemClock.elapsedRealtimeNanos() - ageMs * 1_000_000L;
+        onShutter();
+        return true;
     }
 
     private void onShutter() {
@@ -1793,17 +1949,7 @@ public class SyncActivity extends Activity {
         hint(sys, "Lamps on 50 Hz / 60 Hz mains flicker; short exposures then show stripes. Photo and video "
                 + "exposures of 10 ms (60 Hz: 8.3 ms) or longer become whole steps (10, 20, 30 ms ...); the ISO "
                 + "keeps the brightness. Shorter exposures and astro stay as they are.");
-        subhead(sys, "Remote trigger (experiment)");
-        LinearLayout rr = fieldRow(sys);
-        remoteBtn = button(rr, "Start remote trigger (Google Camera)");
-        remoteBtn.setOnClickListener(v -> {
-            if (master.remoteMode == 1) stopRemote();
-            else startRemote();
-        });
-        hint(sys, "Our cameras off, the clock sync keeps running; a floating 3D button over Google Camera presses "
-                + "its shutter on all phones at the same moment. Needs: display over other apps (CONTROL phone), "
-                + App.NAME + " enabled in Settings > Accessibility (all phones; first App info > Allow restricted settings).");
-        subhead(sys, "Sync test (LED)");
+        subhead(sys, "Sync");   // V0.109: own heading (was under "Sync test (LED)")
         seg(sys, "Frame alignment", new String[]{"On", "Off (tests only)"}, () -> master.align ? 0 : 1,
                 k -> sendState(master.running, k == 0));
         // V0.108: P + rate is the controller; the classic one of V0.107 stays as an option (user 2026-11-29)
@@ -1815,6 +1961,33 @@ public class SyncActivity extends Activity {
                 });
         hint(sys, "P + rate (default): steady frame alignment, also between different phone models. Classic: the "
                 + "controller of V0.107 (filter and overshoot steps).");
+        tsOffsetRow(sys);                    // V0.109 (#48)
+        subhead(sys, "Shutter");             // V0.109 dev04 (#51)
+        seg(sys, "Hardware keys as shutter", new String[]{"Off", "On"}, () -> hwKeys ? 1 : 0, k -> {
+            hwKeys = k == 1;
+            master.log.add("hardware keys as shutter: " + (hwKeys ? "on" : "off"));
+            savePhotoPrefs();
+        });
+        hint(sys, "Volume up / down, camera key, headset or media button, Enter, Space act as the shutter of this "
+                + "CONTROL phone: Bluetooth selfie remotes, USB keyboards, foot pedals. The photo time is still "
+                + "chosen here and sent to all phones. Volume keys do not change the volume while it is on. Works "
+                + "while this app is on screen. Every key is listed in the log (Info).");
+        subhead(sys, "Remote trigger (experiment)");
+        if (RemoteTrigger.available(this)) {
+            LinearLayout rr = fieldRow(sys);
+            remoteBtn = button(rr, "Start remote trigger (Google Camera)");
+            remoteBtn.setOnClickListener(v -> {
+                if (master.remoteMode == 1) stopRemote();
+                else startRemote();
+            });
+            hint(sys, "Our cameras off, the clock sync keeps running; a floating 3D button over Google Camera presses "
+                    + "its shutter on all phones at the same moment. Needs: display over other apps (CONTROL phone), "
+                    + App.NAME + " enabled in Settings > Accessibility (all phones; first App info > Allow restricted settings).");
+        } else {
+            hint(sys, "Not available in this version of the app (built without the accessibility service and "
+                    + "\"display over other apps\"). Everything else works as usual.");
+        }
+        subhead(sys, "LED test");
         LinearLayout ledRow = fieldRow(sys);
         asymEdit = field(ledRow, "Wi-Fi asym us", "");
         asymEdit.setHint("auto");              // empty: every camera its own model's value
@@ -1828,6 +2001,8 @@ public class SyncActivity extends Activity {
             master.asymNs = parseAuto(asymEdit, 1e3);
             master.startCapture((int) Math.max(5, Math.min(600, parse(capEdit, 90))));
         });
+        hint(sys, "Needs VIDEO or PHOTO JPEG: Night, RAW and HDR leave no room for the small LED image. Some cameras "
+                + "refuse it in every mode (Xreal Beam Pro): a red note says so. Progress per phone in Info (LED test).");
         subhead(sys, "Info");
         sections.put("Info", sys);
         header = mono(13);
@@ -1843,6 +2018,7 @@ public class SyncActivity extends Activity {
         logView = mono(11);
         logView.setTextColor(0xFFB0B0B0);
         sys.addView(logView);
+        aboutBlock(sys);                     // V0.109 (#49)
         for (LinearLayout pg : tabPages) styleFieldRows(pg);
         selectTab(TAB_PHOTO);
     }
@@ -2874,7 +3050,84 @@ public class SyncActivity extends Activity {
     }
 
     /** Photo / video mode, format, aspect and bracketing survive app restarts and updates. */
+    /** Frame times in master time, with this phone's timestamp offset (V0.109). */
+    private LedCapture.Clock frameClock() {
+        final CameraNode c = camera;
+        if (c == null) return t -> t + tsOffsetNs;
+        return t -> {
+            long m = c.toMaster(t);
+            return m == Long.MIN_VALUE ? m : m + tsOffsetNs;
+        };
+    }
+
+    /** V0.109: the timestamp offset field (ms, any role) -> tsOffsetNs + stored on this phone. */
+    private void saveTsOffset() {
+        if (tsOffsetEdit == null) return;
+        double ms = Math.max(-TS_OFFSET_MAX_MS, Math.min(TS_OFFSET_MAX_MS, parse(tsOffsetEdit, 0)));
+        tsOffsetNs = Math.round(ms * 1e6);
+        if (camera != null) camera.tsOffsetUs = Math.round(ms * 1e3);
+        getSharedPreferences("device", MODE_PRIVATE).edit()
+                .putFloat(tsKey(curLens != null ? curLens.kind : Lenses.MAIN), (float) ms).apply();
+    }
+
+    /** dev03 (#53): each lens has its own timestamp offset (main lens: the V0.109 dev01 key). */
+    private static String tsKey(int kind) {
+        return kind == Lenses.MAIN || kind < 0 ? "tsOffsetMs" : "tsOffsetMs_" + kind;
+    }
+
+    /** dev03 (#53): the offset of the lens now in use -> tsOffsetNs, STATUS and the field. */
+    private void loadTsOffset() {
+        int kind = curLens != null ? curLens.kind : Lenses.MAIN;
+        tsOffsetNs = Math.round(getSharedPreferences("device", MODE_PRIVATE).getFloat(tsKey(kind), 0f) * 1e6);
+        if (camera != null) camera.tsOffsetUs = Math.round(tsOffsetNs / 1e3);
+        if (tsOffsetEdit != null) tsOffsetEdit.setText(fmtMs(tsOffsetNs));
+        if (tsOffsetLabel != null) tsOffsetLabel.setText(tsOffsetLabelText());
+    }
+
+    private String tsOffsetLabelText() {
+        return "Lens in use: " + (curLens != null ? curLens.label() : "Main") + ". Each lens keeps its own value.";
+    }
+
+    private TextView tsOffsetLabel;
+
+    /** V0.109 (#49): version, authors, licence and the GitHub page (tap opens it). */
+    private void aboutBlock(LinearLayout page) {
+        subhead(page, "About");
+        TextView t = new TextView(this);
+        t.setText(App.TITLE + "\nAuthors: " + App.AUTHORS + "\n" + App.COPYRIGHT + " · MIT License\n" + App.URL);
+        t.setTextSize(14);
+        t.setTextColor(0xFFD0D0D0);
+        t.setLineSpacing(0, 1.2f);
+        t.setPadding(0, dp(4), 0, dp(24));
+        t.setOnClickListener(v -> {
+            try {
+                startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse("https://" + App.URL)));
+            } catch (Exception ignored) {
+            }
+        });
+        page.addView(t);
+    }
+
+    /** V0.109: "Timestamp offset ms" row + hint (CONTROL: SYSTEM > Sync; CAMERA: its own settings panel). */
+    private void tsOffsetRow(LinearLayout page) {
+        tsOffsetEdit = field(fieldRow(page), "Timestamp offset ms", fmtMs(tsOffsetNs));
+        hint(page, "This phone only. + = its pictures are really later than its timestamps say. Only for pairs of "
+                + "different models, measured with a fast LED or a rotating display (e.g. Beam Pro with Pixel 8a: "
+                + "5.6 ms). 0 for two phones of the same model.");
+        tsOffsetLabel = new TextView(this);
+        tsOffsetLabel.setText(tsOffsetLabelText());
+        tsOffsetLabel.setTextSize(12);
+        tsOffsetLabel.setTextColor(0xFFB0B0B0);
+        page.addView(tsOffsetLabel);
+    }
+
+    private static String fmtMs(long ns) {
+        return ns == 0 ? "0" : String.format(Locale.US, "%.1f", ns / 1e6);
+    }
+
     private void savePhotoPrefs() {
+        saveTsOffset();
         if (master == null) return;
         getSharedPreferences("master", MODE_PRIVATE).edit()
                 .putBoolean("cbr", master.cbr)
@@ -2888,6 +3141,7 @@ public class SyncActivity extends Activity {
                 .putFloat("qUs", (float) master.qUs)
                 .putFloat("rateWin", (float) master.rateWinS)
                 .putBoolean("tlOn", tlOn)
+                .putBoolean("hwKeys", hwKeys)
                 .putInt("tlAe", tlAeMode)
                 .putString("tlInterval", tlIntervalEdit != null ? tlIntervalEdit.getText().toString() : "10")
                 .putString("tlFrames", tlFramesEdit != null ? tlFramesEdit.getText().toString() : "100")
@@ -3235,6 +3489,7 @@ public class SyncActivity extends Activity {
         master.qUs = 0;
         master.rateWinS = 30;
         tlOn = sp.getBoolean("tlOn", false);
+        hwKeys = sp.getBoolean("hwKeys", false);
         tlAeMode = Math.max(0, Math.min(1, sp.getInt("tlAe", 0)));
         if (tlIntervalEdit != null) tlIntervalEdit.setText(sp.getString("tlInterval", "10"));
         if (tlFramesEdit != null) tlFramesEdit.setText(sp.getString("tlFrames", "100"));
@@ -3316,6 +3571,10 @@ public class SyncActivity extends Activity {
         ctl.setTextSize(12);
         gearButton();
         rememberLandscapeColumn();
+        // V0.109: this phone's own setting (#48) - the CONTROL controls everything else
+        section(settingsContent, "Sync");
+        tsOffsetRow(settingsContent);
+        styleFieldRows(settingsContent);
         section(settingsContent, "Info");
         header = mono(13);
         header.setTextColor(Color.WHITE);
@@ -3323,6 +3582,7 @@ public class SyncActivity extends Activity {
         table = mono(13);
         table.setTextColor(0xFFD0D0D0);
         settingsContent.addView(table);
+        aboutBlock(settingsContent);         // V0.109 (#49)
         // item 38: tap to focus here too; the distance goes to the CONTROL phone, which sets it for all
         previewView.setOnTouchListener((v, e) -> {
             if (settingsPanel.getVisibility() == android.view.View.VISIBLE) {
@@ -3755,11 +4015,22 @@ public class SyncActivity extends Activity {
         if (seq != seenCaptureSeq) {
             // the analysis stream is only set up for the LED test: the session restarts with it
             // first, then the capture starts
+            if (!ledPending) ledPendingSinceMs = SystemClock.elapsedRealtime();
             ledPending = true;
             if (syncCamera.isStreaming() && syncCamera.hasAnalysis()) {
                 seenCaptureSeq = seq;
                 ledPending = false;
                 led.start(seconds, info);
+            } else if (SystemClock.elapsedRealtime() - ledPendingSinceMs > 10_000) {
+                // V0.109 (#52): the camera cannot add the LED image in this mode (RAW / Night / HDR, or the
+                // session fails, e.g. Xreal Beam Pro): give up and go back to the normal session
+                seenCaptureSeq = seq;
+                ledPending = false;
+                String why = "LED capture not possible here: this camera cannot add the LED image in this mode"
+                        + " (use VIDEO or PHOTO JPEG; the Xreal Beam Pro refuses it)";
+                showRedNote(why);
+                if (master != null) master.log.add(why);
+                led.result = why;
             }
         }
     }
@@ -3920,7 +4191,7 @@ public class SyncActivity extends Activity {
             if (remoteBtn != null) remoteBtn.setText("Start remote trigger (Google Camera)");
             master.log.add("remote trigger stopped");
         }
-        stopService(new android.content.Intent(this, RemoteService.class));
+        if (RemoteTrigger.available(this)) stopService(new android.content.Intent(this, RemoteService.class));
         remoteSvc = false;
     }
 
@@ -3930,6 +4201,10 @@ public class SyncActivity extends Activity {
         if (camera.remoteMode == 1 && !remoteSvc) {
             remoteSvc = true;
             remoteSeenSeq = camera.photoSeq;
+            if (!RemoteTrigger.available(this)) {       // dev10: a build without the remote trigger (3DDualCam)
+                showRedNote("Remote trigger is not available in this version of the app on this phone");
+                return;
+            }
             startService(new android.content.Intent(this, RemoteService.class));
             if (!TapService.enabled()) showNote("Remote trigger: enable " + App.NAME + " in Settings > Accessibility on this phone");
         } else if (camera.remoteMode != 1 && remoteSvc) {
@@ -3966,7 +4241,7 @@ public class SyncActivity extends Activity {
         if (seq == seenPhotoSeq) return;
         seenPhotoSeq = seq;
         if (!running) return;
-        LedCapture.Clock clock = camera != null ? camera::toMaster : t -> t;
+        LedCapture.Clock clock = frameClock();
         SyncCamera.Settings a = syncCamera.activeSettings();
         String info = a == null ? "" : String.format(Locale.US, "exposure %d ns, ISO %d, period %d ns",
                 a.exposureNs, a.iso, a.periodNs);
@@ -3991,7 +4266,7 @@ public class SyncActivity extends Activity {
             startedRecordId = id;
             VideoRecorder.nextNumber = id;                // 3D_vid_NNNN-l.mp4: the master's number
             if (camera != null) camera.maxVid = Math.max(camera.maxVid, id);
-            LedCapture.Clock clock = camera != null ? camera::toMaster : t -> t;
+            LedCapture.Clock clock = frameClock();
             syncCamera.startRecording(this, SyncNet.deviceName(this), "record #" + id + ", " + info, clock,
                     deviceDegrees, startMaster, soundOffsetNs, conformFps, bitrate, hevc);
             buzz(2);                                    // the first frame is ~1.5 s later: no shake
@@ -4033,6 +4308,15 @@ public class SyncActivity extends Activity {
     }
 
     private String ownMissingShown = "-";
+    private String ownClashShown = "-";              // dev11 (B)
+
+    /** "3D_img_0005-r.jpg -> 3D_img_0005-r (1).jpg" -> the note text. */
+    private static String clashText(String c) {
+        int a = c.indexOf(" -> ");
+        if (a < 0) return c;
+        return c.substring(0, a) + " already existed, saved as " + c.substring(a + 4)
+                + ". The next number continues after the existing files.";
+    }
     private final java.util.Set<String> missingShownNo = new java.util.HashSet<>();   // "who number" already shown
 
     /** "#29: 1 frame ..." -> "29" (the video number of a missing-frame key). */
@@ -4156,6 +4440,17 @@ public class SyncActivity extends Activity {
                 ownMissingShown = k;
             }
         }
+        // dev11 (B): a file number already existed on a phone (Android saved "... (1)")
+        String oc = Downloads.clash;
+        if (!oc.equals("-") && !oc.equals(ownClashShown)) {
+            ownClashShown = oc;
+            showWarnNote("This phone: " + clashText(oc));
+        }
+        for (MasterNode.ClientInfo c : master.clients.values()) {
+            if (!c.clashNew) continue;
+            c.clashNew = false;
+            showWarnNote(c.name + ": " + clashText(c.clash));
+        }
         for (MasterNode.ClientInfo c : master.clients.values()) {
             if (!c.vidMissingNew) continue;
             c.vidMissingNew = false;
@@ -4226,6 +4521,14 @@ public class SyncActivity extends Activity {
         }
         if (list.isEmpty()) sb.append("  waiting for cameras...\n");
         else sb.append("  ± = clock fit error, scat = per ping, * = aligning\n");
+        // V0.109 (#48): the timestamp offsets in use (a forgotten value is visible here)
+        StringBuilder ofs = new StringBuilder("  timestamp offset ms:");
+        if (role == ROLE_MASTER_CAMERA) ofs.append(" self ").append(fmtMs(tsOffsetNs));
+        for (MasterNode.ClientInfo c : list) {
+            ofs.append(ofs.length() > 23 ? ", " : " ").append(trim(c.name, 14)).append(' ')
+                    .append(fmtMs(c.tsOffsetUs * 1000L));
+        }
+        if (role == ROLE_MASTER_CAMERA || !list.isEmpty()) sb.append(ofs).append('\n');
         if (role == ROLE_MASTER_CAMERA) {
             sb.append("  own camera: ").append(syncCamera.status()).append('\n');
             sb.append("  WB / focus: ").append(lookText(syncCamera)).append('\n');

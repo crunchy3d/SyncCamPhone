@@ -23,6 +23,32 @@ final class RemoteTrigger {
     private RemoteTrigger() {
     }
 
+    private static Boolean available;
+
+    /**
+     * V0.109 dev10 (user 2026-12-05): false if this build has no remote trigger - an app that includes
+     * SyncCamPhone for Google Play (3DDualCam) removes TapService, RemoteService and the "display over other
+     * apps" permission from the merged manifest. The SYSTEM tab then shows "not available" instead of a
+     * button that opens a settings screen where the app is not listed.
+     */
+    static synchronized boolean available(Context c) {
+        if (available != null) return available;
+        boolean ok = false;
+        try {
+            android.content.pm.PackageManager pm = c.getPackageManager();
+            String pkg = c.getPackageName();
+            pm.getServiceInfo(new android.content.ComponentName(pkg, TapService.class.getName()), 0);
+            pm.getServiceInfo(new android.content.ComponentName(pkg, RemoteService.class.getName()), 0);
+            String[] req = pm.getPackageInfo(pkg, android.content.pm.PackageManager.GET_PERMISSIONS).requestedPermissions;
+            if (req != null) for (String p : req)
+                if (android.Manifest.permission.SYSTEM_ALERT_WINDOW.equals(p)) ok = true;
+        } catch (Exception e) {                       // NameNotFoundException: a component was removed
+            ok = false;
+        }
+        available = ok;
+        return ok;
+    }
+
     /** At the local time targetNs (elapsedRealtimeNanos): click the shutter; the timing is logged. */
     static void tapAt(long targetNs, String tag) {
         new Thread(() -> {

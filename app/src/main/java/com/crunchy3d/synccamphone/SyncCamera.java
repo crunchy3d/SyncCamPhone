@@ -1254,12 +1254,25 @@ final class SyncCamera {
         }
     }
 
-    /** Camera thread: open again a little later (e.g. another app had the camera). */
+    /**
+     * Camera thread: open again a little later (e.g. another app had the camera).
+     * dev09 (user report 2026-12-05): not while the app is in the background - Android refuses the camera
+     * there, so V0.108 retried about once a second (buffers prepared each time, log noise) until the user
+     * came back; onResume() reopens anyway. Only one retry is pending at a time (a second chain could close
+     * the camera the other one had just opened).
+     */
     private void retryOpen() {
-        handler.postDelayed(() -> {
-            if (settings != null && active == null && !recording) reopen();
-        }, 1000);
+        handler.removeCallbacks(retryRun);
+        if (paused) {
+            Log.i(TAG, "retry: app in background -> wait for onResume");
+            return;
+        }
+        handler.postDelayed(retryRun, 1000);
     }
+
+    private final Runnable retryRun = () -> {
+        if (!paused && settings != null && active == null && !recording) reopen();
+    };
 
     /**
      * The activity is visible again: the preview surface may be new and the camera may have been
@@ -1273,6 +1286,7 @@ final class SyncCamera {
         paused = false;
         lastFrameMs = SystemClock.elapsedRealtime();
         handler.post(() -> {
+            handler.removeCallbacks(retryRun);           // dev09: this reopen replaces a pending retry
             if (settings == null) return;
             if (recording) {
                 reopenAfterRecording = true;

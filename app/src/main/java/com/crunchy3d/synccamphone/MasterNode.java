@@ -26,6 +26,9 @@ final class MasterNode {
         volatile boolean focusSharp, focusNew;
         String vidMissing = "-";          // item 41: missing video frames of its last recording
         volatile boolean vidMissingNew;
+        volatile long tsOffsetUs;         // V0.109: the camera's timestamp offset (STATUS 41)
+        String clash = "-";               // dev11: last file Android renamed on that phone (STATUS 42)
+        volatile boolean clashNew;
         InetAddress address;
         int port;
         volatile long lastSeenMs;
@@ -224,7 +227,7 @@ final class MasterNode {
         if (on == record) return;
         long now = SystemClock.elapsedRealtimeNanos();
         if (on) {
-            int mx = Math.max(recordId, ownMaxVid);
+            int mx = Math.max(Math.max(recordId, ownMaxVid), Downloads.clashVid);
             for (ClientInfo c : clients.values()) if (!c.lost) mx = Math.max(mx, c.maxVid);
             recordId = mx + 1;
             recStart = now + 1_500_000_000L;      // 4K encoders need about 1 s to start
@@ -288,7 +291,7 @@ final class MasterNode {
 
     /** The number the next photo gets: after the highest file number on any phone. */
     int nextPhotoNumber() {
-        int mx = Math.max(photoSeq, ownMaxImg);
+        int mx = Math.max(Math.max(photoSeq, ownMaxImg), Downloads.clashImg);   // dev11: + renamed / tested here
         for (ClientInfo c : clients.values()) if (!c.lost) mx = Math.max(mx, c.maxImg);
         return mx + 1;
     }
@@ -494,6 +497,16 @@ final class MasterNode {
             }
         }
         if (f.length > 36) c.lens = Integer.parseInt(f[36]);
+        if (f.length > 41) {
+            try {
+                c.tsOffsetUs = Long.parseLong(f[41]);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (f.length > 42 && !f[42].equals(c.clash)) {    // dev11 (B)
+            c.clash = f[42];
+            if (!f[42].equals("-")) c.clashNew = true;
+        }
         if (f.length > 40 && !f[40].equals(c.vidMissing)) {
             boolean firstSeen = c.lastSeenMs == 0;
             c.vidMissing = f[40];

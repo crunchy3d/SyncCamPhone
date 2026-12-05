@@ -10,8 +10,11 @@ final class App {
     private App() {}
 
     static final String NAME = "SyncCamPhone";
-    static final String VERSION = "V0.108";
-    static final String TITLE = NAME + " " + VERSION;
+    static final String VERSION = "V0.109";
+    static final String TITLE = Flavor.TITLE_PREFIX + NAME + " " + VERSION;   // "RE_" in the restricted APK
+    static final String AUTHORS = "Damir Vrancic and Claude";
+    static final String COPYRIGHT = "Copyright (c) 2026 Damir Vrancic";
+    static final String URL = "github.com/crunchy3d/SyncCamPhone";
     /** Files go to Download/SyncCamPhone; the old folder is still read for the file numbering. */
     static final String FOLDER = NAME, OLD_FOLDER = "CamSyncProbe";
 }

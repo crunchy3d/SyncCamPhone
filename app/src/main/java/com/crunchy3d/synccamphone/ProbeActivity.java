@@ -171,11 +171,25 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
     private void loadCameraList() {
         List<String> labels = new ArrayList<>();
         try {
-            cameraIds = cameraManager.getCameraIdList();
-            for (String id : cameraIds) {
+            List<String> ids = new ArrayList<>(java.util.Arrays.asList(cameraManager.getCameraIdList()));
+            for (String id : ids) {
                 CameraCharacteristics c = cameraManager.getCameraCharacteristics(id);
                 labels.add("Camera " + id + " (" + CameraInfo.facingName(c.get(CameraCharacteristics.LENS_FACING)) + ")");
             }
+            // V0.109 dev02 (#53): cameras not in the public list but openable by ID (Xreal Beam Pro: camera 2 =
+            // the right lens)
+            for (int i = 0; i < 10; i++) {
+                String id = Integer.toString(i);
+                if (ids.contains(id)) continue;
+                try {
+                    CameraCharacteristics c = cameraManager.getCameraCharacteristics(id);
+                    ids.add(id);
+                    labels.add("Camera " + id + " (" + CameraInfo.facingName(c.get(CameraCharacteristics.LENS_FACING))
+                            + ", hidden)");
+                } catch (Exception ignored) {
+                }
+            }
+            cameraIds = ids.toArray(new String[0]);
         } catch (Exception e) {
             labels.add("Error: " + e.getMessage());
         }
