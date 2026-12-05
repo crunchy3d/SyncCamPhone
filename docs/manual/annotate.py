@@ -51,8 +51,8 @@ save('master_astro', mark(shot('master_astro'), [(140, 765), (965, 765), (2176, 
 for n in ['set_photo', 'set_photo2', 'set_hdr2', 'set_video', 'set_look', 'set_system']:
     save(n, shot(n), crop=(1064, 0, 2400, 1080), width=1100)
 # start screen (landscape) and the position question
-save('start_screen', shot('start_screen'), crop=(100, 150, 2300, 1080), width=1400)
-save('position_dialog', shot('position_dialog'), crop=(540, 325, 1855, 830), width=900)
+save('start_screen', shot('start_screen'), crop=(118, 210, 2274, 1030), width=1400)   # V0.109 layout
+save('position_dialog', shot('position_dialog'), crop=(150, 315, 2245, 840), width=1400)   # V0.109: full width
 # V0.108: the Sync controller choice (SYSTEM, Sync test section)
-save('set_system_sync', shot('set_system_sync'), crop=(1064, 0, 2400, 520), width=1100)
+save('set_system_sync', shot('set_system_sync'), crop=(1064, 0, 2400, 1080), width=1100)   # V0.109: + Timestamp offset, Shutter
 print('ok')
