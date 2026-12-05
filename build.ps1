@@ -1,7 +1,11 @@
-# Builds SyncCamPhone and (with -Install) installs it on every phone connected via adb.
-# Usage:  .\build.ps1            build only
-#         .\build.ps1 -Install   build and install on all connected phones
-param([switch]$Install)
+# Builds both versions of SyncCamPhone and (with -Install) installs one on every phone connected via adb.
+#   full        app\build\outputs\apk\full\debug\app-full-debug.apk   (SyncCamPhone)
+#   restricted  app\build\outputs\apk\re\debug\app-re-debug.apk       (RE_SyncCamPhone: no remote trigger,
+#               no photo / video read permission)
+# Usage:  .\build.ps1                        build both
+#         .\build.ps1 -Install               build and install the full version on all connected phones
+#         .\build.ps1 -Install -Restricted   build and install the restricted version
+param([switch]$Install, [switch]$Restricted)
 
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
@@ -19,11 +23,14 @@ if (-not (Test-Path 'local.properties')) {
 
 # javac notes (e.g. "uses a deprecated API") go to stderr: do not treat them as errors
 $ErrorActionPreference = 'Continue'
-.\gradlew.bat assembleDebug 2>&1 | ForEach-Object { "$_" }
+.\gradlew.bat assembleFullDebug assembleReDebug 2>&1 | ForEach-Object { "$_" }
 $ErrorActionPreference = 'Stop'
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-$apk = 'app\build\outputs\apk\debug\app-debug.apk'
-Write-Host "APK: $apk"
+$full = 'app\build\outputs\apk\full\debug\app-full-debug.apk'
+$re = 'app\build\outputs\apk\re\debug\app-re-debug.apk'
+Write-Host "APK (full):       $full"
+Write-Host "APK (restricted): $re"
+$apk = if ($Restricted) { $re } else { $full }
 
 if ($Install) {
     $adb = "$sdk\platform-tools\adb.exe"
