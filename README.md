@@ -23,22 +23,25 @@ videos with any stereo software (for example with [StereoMate](https://github.co
   reported (or optionally filled), so both eyes keep the same frame count
 - **Viewer**: swipe through the photos and videos of each phone, with zoom and video playback
 - **Anti-flicker** (50 / 60 Hz) against stripes under mains lamps, in photos and videos
-- **Lenses**: main, ultra-wide (video) and front camera, chosen on the CONTROL phone
+- **Lenses**: main, ultra-wide, telephoto and front camera, and both main lenses of the Xreal Beam Pro, chosen
+  on the CONTROL phone
+- **Shutter buttons**: a Bluetooth selfie remote, a keyboard or a foot pedal can release all phones
+  (Settings > SYSTEM > Hardware keys as shutter)
 - **MONO** mode for a single phone
-- **Remote trigger** (experimental): presses the shutter of Google Camera, Blackmagic Camera or other
-  camera apps on all phones at the same moment
+- **Remote trigger** (experimental, full version only): presses the shutter of Google Camera, Blackmagic
+  Camera or other camera apps on all phones at the same moment
 
 ## Phones
 
-Tested with **Google Pixel 7a** (recommended), **Pixel 10 Pro**, **Pixel 4** and **Xreal Beam Pro** (only left
+Tested with **Google Pixel 7a** (recommended), **Pixel 10 Pro**, **Pixel 4** and **Xreal Beam Pro** (left or right
 lens). Two phones of the same model give the best stereo pairs. Different models are synchronised as well (tested:
 Pixel 4 with Xreal Beam Pro), but their lenses differ and the brightness of the two pictures can differ
-considerably. Other Android phones (8.0 or newer) may work if their camera allows manual frame
+considerably. SyncCamPhone needs **Android 10** or newer. Other phones may work if their camera allows manual frame
 timing - **Probe (camera tests) -> Timing test** in the app tells you.
 
 ## Download and install
 
-1. Download `SyncCamPhone_V0_108.apk` from the [Releases](../../releases) page on each phone.
+1. Download `SyncCamPhone_V0_109.apk` from the [Releases](../../releases) page on each phone.
 2. Download it with **Chrome** and open it from Chrome's download message; allow Chrome to "install unknown
    apps" when Android asks. (Opening the APK in Files by Google or Firefox may end with "The app wasn't
    installed" on some phones.)
@@ -50,14 +53,24 @@ download the APK on the PC, open the **[APK Installer (WebUSB)](https://crunchy3
 turn on USB debugging). Nothing needs to be installed on the PC, and the APK goes only to the phone
 ([source and offline version](https://github.com/crunchy3d/webusb-apk-installer)).
 
+### Two versions
+
+| App | What it is |
+|---|---|
+| **SyncCamPhone** (this repository) | The full version. |
+| **RE_SyncCamPhone** | A restricted version for app stores with stricter rules: no remote trigger and no permission to read photos and videos. At the start it asks once for access to the folder `Download/SyncCamPhone`, so that the file numbers continue. Everything else is the same. |
+
+Both are built from the same source (Gradle flavors `full` and `re`). Both can be installed on the same phone,
+but use the same version on all phones of a pair.
+
 Development test versions (newer, but less tested than the releases) are available at
 [mega.nz](https://mega.nz/folder/q6BygQKC#CWpQsq2VRka-N665Amcztg).
 
-Read the **[User Manual (PDF)](docs/SyncCamPhone_User_Manual_V0_108.pdf)** before the first use. Also in
-[German](docs/SyncCamPhone_User_Manual_V0_108_DE.pdf), [French](docs/SyncCamPhone_User_Manual_V0_108_FR.pdf),
-[Dutch](docs/SyncCamPhone_User_Manual_V0_108_NL.pdf), [Slovene](docs/SyncCamPhone_User_Manual_V0_108_SL.pdf),
-[Chinese (Simplified)](docs/SyncCamPhone_User_Manual_V0_108_ZH.pdf) and
-[Japanese](docs/SyncCamPhone_User_Manual_V0_108_JA.pdf) (the app itself is in English; the manuals keep its button and setting names in English).
+Read the **[User Manual (PDF)](docs/SyncCamPhone_User_Manual_V0_109.pdf)** before the first use. Also in
+[German](docs/SyncCamPhone_User_Manual_V0_109_DE.pdf), [French](docs/SyncCamPhone_User_Manual_V0_109_FR.pdf),
+[Dutch](docs/SyncCamPhone_User_Manual_V0_109_NL.pdf), [Slovene](docs/SyncCamPhone_User_Manual_V0_109_SL.pdf),
+[Chinese (Simplified)](docs/SyncCamPhone_User_Manual_V0_109_ZH.pdf) and
+[Japanese](docs/SyncCamPhone_User_Manual_V0_109_JA.pdf) (the app itself is in English; the manuals keep its button and setting names in English).
 
 ## Quick start
 
@@ -74,14 +87,18 @@ phones: it synchronises and triggers them.
 ## Building from source
 
 Requirements: Android SDK and JDK 17. The PowerShell script is for Windows; on other systems use
-`./gradlew assembleDebug`.
+`./gradlew assembleFullDebug assembleReDebug`.
 
 ```powershell
-.\build.ps1             # build app\build\outputs\apk\debug\app-debug.apk
-.\build.ps1 -Install    # build and install on all phones connected with USB debugging
+.\build.ps1                       # build both versions (app\build\outputs\apk\full\... and ...\re\...)
+.\build.ps1 -Install              # build and install the full version on all phones connected with USB debugging
+.\build.ps1 -Install -Restricted  # the same with the restricted version
 ```
 
-The internal application ID is `com.crunchy3d.synccamphone`.
+The internal application IDs are `com.crunchy3d.synccamphone` (full) and `com.crunchy3d.synccamphone.re`
+(restricted). `app/src/main` is the restricted version; `app/src/full` adds the remote trigger services and the
+read permissions. `python tools/export_restricted.py <out_dir> <readme.md>` exports the restricted version as a
+stand-alone project without flavors (for apps that include SyncCamPhone).
 
 The manual is generated with Python (ReportLab, Pillow): `python docs/manual/make_manual.py`.
 
