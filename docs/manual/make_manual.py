@@ -25,7 +25,7 @@ from reportlab.platypus.tableofcontents import TableOfContents
 
 HERE = Path(__file__).resolve().parent
 IMG = HERE / 'img'
-OUT_BASE = 'SyncCamPhone_User_Manual_V0_108'
+OUT_BASE = 'SyncCamPhone_User_Manual_V0_109'
 LANGS = ['de', 'fr', 'nl', 'sl', 'zh', 'ja']
 TR = {}          # English -> translation of the current language
 SEEN = []        # English strings in build order (extract mode)
@@ -129,7 +129,7 @@ def set_fonts(lang):
 
 
 
-VERSION = 'Version V0.108 – November 2026'
+VERSION = 'Version V0.109 – December 2026'
 INK = colors.HexColor('#1F2933')
 ACCENT = colors.HexColor('#1F5A96')
 MUTED = colors.HexColor('#5F6B7A')
@@ -257,7 +257,7 @@ def on_page(c, doc):
     c.saveState()
     c.setFont(F(), 8.5)
     c.setFillColor(MUTED)
-    c.drawString(20 * mm, 12 * mm, t('SyncCamPhone V0.108 \u2013 User Manual'))
+    c.drawString(20 * mm, 12 * mm, t('SyncCamPhone V0.109 \u2013 User Manual'))
     c.drawRightString(190 * mm, 12 * mm, str(doc.page))
     c.setStrokeColor(RULE)
     c.setLineWidth(0.5)
@@ -312,14 +312,18 @@ def ch_intro():
                   'and night landscapes.',
                   '<b>Time-lapse</b>: synchronised stereo photos at a fixed interval.',
                   '<b>Stereo video</b> up to 4K at 30 frames per second, with sound.',
-                  '<b>Lenses</b>: main, ultra-wide and front camera, chosen on the CONTROL phone.',
+                  '<b>Lenses</b>: main, ultra-wide, telephoto and front camera, and on the Xreal Beam Pro both main lenses '
+                  '(left and right), chosen on the CONTROL phone.',
+                  '<b>Shutter buttons</b>: a Bluetooth selfie remote, a keyboard or a foot pedal can release the '
+                  'shutter of all phones.',
                   '<b>MONO</b>: the same photo and video modes on a single phone.',
-                  '<b>Remote trigger</b> (experimental): presses the shutter of Google Camera or the record '
-                  'button of Blackmagic Camera on all phones at the same moment.']),
+                  '<b>Remote trigger</b> (experimental, not in RE_SyncCamPhone): presses the shutter of Google '
+                  'Camera or the record button of Blackmagic Camera on all phones at the same moment.']),
         P('What you need', 'h2'),
         *bullets(['Two phones, best of the same model: <b>Google Pixel 7a</b> (recommended), <b>Pixel 10 Pro</b>, '
-                  '<b>Pixel 4</b>, or <b>Xreal Beam Pro</b> (its left lens). Other phones: the app finds their lenses by itself; '
-                  '<b>Probe → Timing test</b> shows whether a phone can be synchronised.',
+                  '<b>Pixel 4</b>, or <b>Xreal Beam Pro</b> (its left or right lens). Other phones: the app finds their lenses by '
+                  'itself; <b>Probe → Timing test</b> shows whether a phone can be synchronised.',
+                  '<b>Android 10</b> or newer on every phone.',
                   'A stereo bar or rig that holds both phones side by side, in landscape, at the same height.',
                   'For Astro and time-lapse: a stable tripod.',
                   'Wi-Fi: the CONTROL phone opens a hotspot and the camera phones connect to it. No internet is '
@@ -348,6 +352,16 @@ def ch_start():
           'microphone and photos permissions when Android asks. An update installs over the old version and keeps '
           'all settings and permissions. Test versions up to V0.101 (CamSyncProbe) are a separate app: '
           'uninstall them.'),
+        P('SyncCamPhone needs <b>Android 10</b> or newer. On older phones Android refuses the installation '
+          '("not compatible").'),
+        P('Two versions', 'h2'),
+        table([['App', 'What it is'],
+               ['SyncCamPhone', 'The full version, with everything described in this manual.'],
+               ['RE_SyncCamPhone', 'A restricted version for app stores with stricter rules: no remote trigger '
+                                   '(chapter 8) and no permission to read photos and videos (the file numbers: '
+                                   'chapter 9). Everything else is the same.']], [42, 128]),
+        P('Both can be installed on the same phone, but only one may be open at a time. Use the same version on '
+          'all phones of a pair.'),
         P('Connecting the phones', 'h2'),
         *steps(['On the <b>CONTROL phone</b>: turn on the Wi-Fi hotspot in Android settings.',
                 'On every <b>camera phone</b>: connect to that hotspot.',
@@ -358,21 +372,22 @@ def ch_start():
         tip('A house Wi-Fi also works, but the hotspot of the CONTROL phone gives the most stable clock sync. '
             'If another phone opens the hotspot, all messages pass through it and the sync gets less precise.'),
         pic('start_screen', head='The start screen', width=105 * mm,
-            caption='The start screen shows the version and the lenses this phone has. It turns with the phone.'),
+            caption='The start screen shows the version and the lenses this phone has. It turns with the phone. In '
+                    'landscape, CAMERA is at the right edge: it stays usable when the other phone covers most of '
+                    'this screen (overlapping phones on a stereo bar).'),
         table(roles, [42, 128]),
         Spacer(1, 3 * mm),
-        Table([[img('position_dialog', 70 * mm),
-                [P('After <b>CONTROL + CAMERA</b> or <b>CAMERA</b> the app asks for the <b>position of this '
-                   'camera</b>: <b>LEFT</b> or <b>RIGHT</b>. Seen from behind the phones, the left phone writes '
-                   'files ending in <b>-l</b>, the right phone files ending in <b>-r</b>. Stereo software pairs '
-                   'the files by these endings.'),
-                 P('The two buttons stand side by side like the phones: <b>LEFT</b> on the left, <b>RIGHT</b> on '
-                   'the right.'),
-                 P('If two phones choose the same side, a <b>red note</b> on the CONTROL phone and on those '
-                   'cameras names them for a few seconds ("Both RIGHT: … the file names will not pair"). It '
-                   'is only a warning: a third camera may share a side on purpose.')]]],
-              colWidths=[75 * mm, 95 * mm],
-              style=TableStyle([('VALIGN', (0, 0), (-1, -1), 'TOP'), ('LEFTPADDING', (0, 0), (-1, -1), 0)])),
+        # V0.109: the question is as wide as the screen in landscape -> picture above the text
+        KeepTogether([img('position_dialog', 120 * mm), Spacer(1, 3 * mm),
+                      P('After <b>CONTROL + CAMERA</b> or <b>CAMERA</b> the app asks for the <b>position of this '
+                        'camera</b>: <b>LEFT</b> or <b>RIGHT</b>. Seen from behind the phones, the left phone writes '
+                        'files ending in <b>-l</b>, the right phone files ending in <b>-r</b>. Stereo software pairs '
+                        'the files by these endings.')]),
+        P('The two buttons stand side by side like the phones: <b>LEFT</b> on the left, <b>RIGHT</b> on '
+          'the right. In landscape the question is as wide as the screen, so RIGHT is on the right half.'),
+        P('If two phones choose the same side, a <b>red note</b> on the CONTROL phone and on those '
+          'cameras names them for a few seconds ("Both RIGHT: … the file names will not pair"). It '
+          'is only a warning: a third camera may share a side on purpose.'),
         P('Once the roles are chosen, the cameras start by themselves. Wait until the status at the top left '
           'turns green (<b>SYNC</b>, see chapter 3). This takes about 20–40 s after the start.'),
     ]
@@ -449,7 +464,13 @@ def ch_lenses():
             ['Ultra-wide 0.5×', 'video only', 'In photo mode the phone keeps the main sensor: the app notices it, '
                                                'uses Main and shows a red note. Video works.'],
             ['Front', 'photo and video', 'Longest exposure 1 s (Astro uses 1 s frames).'],
-            ['Telephoto', '–', 'Offered automatically on phones that have one (e.g. Pixel 4: 2×).']]
+            ['Telephoto', '–', 'Offered automatically on phones that have one (Pixel 4: 2×, Pixel 10 Pro: 5×). If '
+                                'the pictures still come from the main sensor, the app raises the zoom in small '
+                                'steps until the telephoto takes over, and remembers it on this phone. Very close '
+                                'or dark subjects: the phone itself may use the main sensor (a yellow note says '
+                                'so).'],
+            ['Left 1× / Right 1×', '–', 'Xreal Beam Pro only: its two main lenses (chips L 1× and R 1×). Left '
+                                         'and Right count as the same lens: no "Different lens" note.']]
     return [
         h1('4. Lenses'),
         P('The app finds the lenses of each phone by itself and lists them on the start screen. Only lenses that '
@@ -459,8 +480,8 @@ def ch_lenses():
                   '<b>Camera phone</b>: tap its own <b>Lens</b> chip to use another lens on this phone only, e.g. a '
                   'synchronised main + ultra-wide pair of the same scene. The next lens change on the CONTROL '
                   'phone sets all phones to its lens again.',
-                  'When a camera\'s lens differs from the CONTROL phone\'s, a <b>red note</b> shows it for a few '
-                  'seconds on both phones.']),
+                  'When a camera\'s lens still differs from the CONTROL phone\'s 3 s after a lens change, a '
+                  '<b>red note</b> shows it for a few seconds on both phones.']),
         table(rows, [30, 30, 110]),
         tip('For 3D pictures both phones must use the same lens. Different lenses are useful for non-3D work, '
             'for example a wide overview and a main-lens detail recorded at the same moment.'),
@@ -483,7 +504,8 @@ def ch_photo():
                 'Tap <b>AE</b> to measure the light (or set exposure and ISO with the sliders).',
                 'Tap the image to focus, or set the focus with the focus chip. With a CONTROL only phone, tap '
                 'the image on a camera phone: all phones then use that distance.',
-                'Press the shutter. All phones take the photo at the same moment.']),
+                'Press the shutter (or a Bluetooth remote, chapter 7.5). All phones take the photo at the same '
+                'moment.']),
         P('Below the sync status the CONTROL phone shows the result of the last photo, e.g. <b>photo #12: -3 µs'
           '</b> (how far apart the frames of the phones were). The thumbnail under the shutter shows the last photo '
           'or video; tap it to view your photos and videos (chapter 3.5).'),
@@ -659,8 +681,9 @@ def ch_settings():
                    ['Focus', '<b>auto</b>, manual', 'Manual: the distance in metres (Manual focus m).']],
                   [30, 52, 88])]
     out += [PageBreak(), pic('set_system', head='7.5 SYSTEM', width=125 * mm),
-            pic('set_system_sync', width=100 * mm,
-                caption='Further down in SYSTEM: Frame alignment and the Sync controller.'),
+            pic('set_system_sync', width=110 * mm,
+                caption='Further down in SYSTEM: Sync (Frame alignment, Sync controller, Timestamp offset) and '
+                        'Shutter.'),
             table([['Setting', 'Choices (default)', 'Meaning'],
                    ['Standby after s', '<b>120</b> (min 10)', 'Time without use before the cameras switch off.'],
                    ['Photo JPEG', '<b>camera</b>, app (from YUV)', 'app: for phones whose camera JPEG disturbs '
@@ -675,15 +698,29 @@ def ch_settings():
                                                                '10 ms (60 Hz: 8.3 ms) or longer become whole steps '
                                                                '(10, 20, 30 ms), the ISO keeps the brightness. Choose '
                                                                'the mains frequency of your country.'],
-                   ['Remote trigger', 'button', 'Chapter 8.'],
-                   ['Sync test (LED)', 'Frame alignment, LED capture', 'Technical timing tests. Keep Frame '
-                                                                       'alignment <b>On</b>.'],
+                   ['Frame alignment', '<b>On</b>, Off (tests only)', 'Keeps the video frames of all phones in '
+                                                                     'step. Keep it <b>On</b>.'],
                    ['Sync controller', '<b>P + rate</b>, Classic (V0.107)', 'P + rate: steady frame alignment, '
                                                                           'also between different phone models. '
                                                                           'Classic: the controller of V0.107, kept '
                                                                           'as an option.'],
+                   ['Timestamp offset ms', '<b>0</b> (−50 … +50)', 'This phone only, for each lens. + = its '
+                                                                  'pictures are really later than their '
+                                                                  'timestamps say. Only for pairs of different '
+                                                                  'models (e.g. Beam Pro with a Pixel), measured '
+                                                                  'with a fast LED or a rotating display. A camera '
+                                                                  'phone has it in its own settings (gear).'],
+                   ['Hardware keys as shutter', '<b>Off</b>, On', 'CONTROL phone: the volume keys, camera key, '
+                                                                'headset / media button, Enter and Space release '
+                                                                'the shutter - for Bluetooth selfie remotes, '
+                                                                'keyboards and foot pedals. The volume keys do not '
+                                                                'change the volume while On. Works while '
+                                                                'SyncCamPhone is on screen.'],
+                   ['Remote trigger', 'button', 'Chapter 8 (not in RE_SyncCamPhone).'],
+                   ['LED test', 'Wi-Fi asym, LED s, LED capture', 'Technical timing test.'],
                    ['Info', '', 'Table of all phones, clock graph and log (useful when something does not '
-                                'work).']],
+                                'work).'],
+                   ['About', '', 'Version, authors and licence; a tap opens the GitHub page.']],
                   [34, 52, 84])]
     return out
 
@@ -696,6 +733,8 @@ def ch_remote():
           'SyncCamPhone switches its own cameras off but keeps the clock sync running in the background. A floating '
           '<b>3D</b> button on the CONTROL phone presses the other app\'s shutter or record button on all phones at '
           'the same moment.'),
+        P('The remote trigger is only in <b>SyncCamPhone</b>. In <b>RE_SyncCamPhone</b> the SYSTEM tab shows '
+          '"Not available in this version of the app".'),
         warn('The other app takes the photo or starts the video 0 to 2 frames (0 to about 70 ms) after the press, '
              'differently on each phone, and its video frames are not kept in step. Use the remote trigger for '
              '<b>still scenes</b> (landscapes, buildings); for moving subjects use SyncCamPhone\'s own modes.'),
@@ -743,6 +782,15 @@ def ch_files():
         tip('The numbering continues after the highest number found on any phone, also in the folder of earlier '
             'versions (Download/CamSyncProbe). If you delete all files on all phones, it starts again at 0001; '
             'copy the files to the PC first, otherwise new photos get the same numbers as old ones.'),
+        P('RE_SyncCamPhone and the file numbers', 'h2'),
+        P('RE_SyncCamPhone has no permission to read photos and videos, so it does not see the files of '
+          'SyncCamPhone or of other apps. At the start it therefore asks once (<b>File numbers</b>) for the folder '
+          'Download/SyncCamPhone: tap <b>Choose folder</b>, then <b>Use this folder</b> and <b>Allow</b>. Then '
+          'its numbers continue after all files in that folder.'),
+        P('If a number already exists on a phone without the app seeing it, Android saves the new file as '
+          '<b>… (1)</b>. The CONTROL phone then shows a yellow note (e.g. <b>3D_img_0006-r.jpg already existed, '
+          'saved as 3D_img_0006-r (1).jpg</b>), and the next number continues after the existing files. Rename '
+          'that one file on the PC so that the pair matches.'),
     ]
 
 
@@ -758,7 +806,8 @@ def ch_trouble():
                                         'to SyncCamPhone; the cameras reconnect.'],
             ['Red note "Both LEFT / Both RIGHT"', 'Two phones chose the same side: restart one of them with the '
                                                   'other side (chapter 2).'],
-            ['Red note "Different lens"', 'A camera phone uses another lens than the CONTROL phone (chapter 4).'],
+            ['Red note "Different lens"', 'A camera phone has used another lens than the CONTROL phone for more '
+                                           'than 3 s (chapter 4).'],
             ['Red note "… not available in photo mode"', 'This lens does not work in photo mode on this '
                                                               'phone; Main is used. Use it in video mode.'],
             ['Pictures of the two phones differ in brightness or colour', 'Press AE again; use <b>auto '
@@ -775,7 +824,15 @@ def ch_trouble():
             ['The phone is full', 'Copy the files to a PC and delete them on the phone. Turn off <b>Burst single '
                                   'DNGs</b> (300 MB per photo).'],
             ['Cameras switched off', 'Standby: tap the CONTROL screen.'],
-            ['The 3D button does not appear', 'Allow display over other apps for SyncCamPhone on the CONTROL phone.'],
+            ['The 3D button does not appear', 'Allow display over other apps for SyncCamPhone on the CONTROL phone '
+                                              '(RE_SyncCamPhone has no remote trigger).'],
+            ['A Bluetooth remote changes the volume', 'Turn on SYSTEM → <b>Hardware keys as shutter</b> on the '
+                                                      'CONTROL phone (chapter 7.5).'],
+            ['Yellow note "… already existed, saved as … (1)"', 'A photo with this number was already on that '
+                                                              'phone (chapter 9). The next numbers continue '
+                                                              'after it.'],
+            ['Installation: "not compatible"', 'The phone has Android 9 or older; SyncCamPhone needs Android 10 '
+                                                'or newer.'],
             ['A new phone model does not sync', 'Run Probe → Timing test on it: it shows whether its camera can '
                                                 'be kept in step.']]
     return [h1('10. Tips and troubleshooting'),
@@ -804,7 +861,8 @@ def ch_appendix():
             ['', 'Fill lost frames / Preview', 'off / 1920'],
             ['WB · TONE · FOCUS', 'White balance / Tone / Focus', 'auto shared / standard / auto'],
             ['SYSTEM', 'Standby after s / Photo JPEG', '120 / camera'],
-            ['', 'Burst single DNGs / GPU merge / Anti-flicker / Frame alignment', 'off / On / Off / On']]
+            ['', 'Burst single DNGs / GPU merge / Anti-flicker / Frame alignment', 'off / On / Off / On'],
+            ['', 'Sync controller / Timestamp offset / Hardware keys as shutter', 'P + rate / 0 / Off']]
     return [h1('11. Appendix: default settings'), table(rows, [35, 80, 55], bold_first=True),
             Spacer(1, 8 * mm),
             Paragraph('SyncCamPhone – Damir Vrancic and Claude, ' + t(VERSION) + '.', S['small'])]
