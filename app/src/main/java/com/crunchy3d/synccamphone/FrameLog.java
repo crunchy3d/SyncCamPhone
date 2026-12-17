@@ -14,8 +14,8 @@ import java.util.Locale;
  * app start). Remove or switch off (ENABLED = false) before a public release.
  */
 final class FrameLog {
-    static final boolean ENABLED = false;            // V0.108 release: off (development logs)
-    static final double MAX_S = 60;                   // user 2026-11-29: tests of 60 s
+    static final boolean ENABLED = true;             // V0.203 dev04 log / dev05: ON for the sync tests (OFF for releases)
+    static final double MAX_S = 180;                  // 4 fps test 2026-12-10 (was 60)
 
     private final Context ctx;
     private final String prefix;

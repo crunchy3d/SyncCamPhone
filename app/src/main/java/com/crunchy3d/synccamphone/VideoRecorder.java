@@ -297,6 +297,7 @@ final class VideoRecorder {
                             + String.format(java.util.Locale.US, "%.2f %%", (conformFps * periodNs / 1e9 - 1) * 100)
                             + ")" : "real timing"));
             if (!vendorParams.isEmpty()) csv.write("# encoder vendor parameters: " + vendorParams + "\n");
+            csv.write("# " + Leveller.I.note() + "\n");                     // V0.206 dev01: level at the start
             csv.write("# F,tsLocal,tsMaster (frames written) / E,ptsUs,flags,size,realPtsUs (their samples)\n");
             videoTrack = -1;
             audioTrack = -1;

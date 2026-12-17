@@ -55,6 +55,18 @@ final class MergeCore {
         // DNG CameraCalibration: reference camera -> this camera), R, G, B
         final float[] cal = {1, 1, 1};
         int iso = 100;
+        // V0.204 dev03: lens distortion of the RAW sensor (LENS_DISTORTION k1..k5, LENS_INTRINSIC_CALIBRATION
+        // fx fy cx cy s, in pre-correction active array pixels; SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE), or null
+        float[] lensDist, lensIntr;
+        int[] preCorr;                              // left top width height
+        // dev03a: does the camera itself correct distortion (DISTORTION_CORRECTION_AVAILABLE_MODES has a mode
+        // other than OFF)? FALSE: its values are never used / checked (Pixel 4 tele: wrong shape) -> not applied.
+        // null = not known (older bench scenes): applied
+        Boolean camCorrects;
+        // dev03b: is the RAW from the ultra-wide? Only there the camera's own JPEG is corrected with these values
+        // (7a UW #111/#112 within 2 px); main ~1 px (10 Pro #224), telephoto JPEGs NOT corrected (10 Pro #223:
+        // -7 px pincushion, ours -15; Pixel 4 #143). FALSE: not applied; null = unknown (older scenes): applied
+        Boolean lensWide;
     }
 
     /**
@@ -68,6 +80,14 @@ final class MergeCore {
         final float[] ccm = new float[9];
         float g0 = 1, step = 1, bright = 1;
         int ne = 1;
+        // V0.203 dev05: the shadow lift's median level (log2), so that all phones lift the same areas the same
+        // (a dark area seen by one phone only moved its own median); NaN = each phone its own (older master)
+        float shMed = Float.NaN;
+        // V0.203 dev07: the mid anchor (weight, median output level, exponent; see fuseGain)
+        float midT = 0, midA = 1, midS = 1;
+        // V0.203 dev17: the EARLY part only (white balance, colour matrix, fusion exposures; sent before the
+        // master's fusion): the camera fuses with it and waits for the full Tone (brightness, ...) afterwards
+        boolean early;
 
         String encode() {
             StringBuilder s = new StringBuilder();
@@ -75,6 +95,8 @@ final class MergeCore {
             s.append('|');
             for (int i = 0; i < 9; i++) s.append(i > 0 ? ";" : "").append(ccm[i]);
             s.append('|').append(g0).append('|').append(step).append('|').append(ne).append('|').append(bright);
+            s.append('|').append(shMed);                                 // NaN = none; older cameras ignore extra fields
+            s.append('|').append(midT).append('|').append(midA).append('|').append(midS);
             return s.toString();
         }
 
@@ -89,6 +111,12 @@ final class MergeCore {
                 t.step = Float.parseFloat(f[3]);
                 t.ne = Integer.parseInt(f[4]);
                 t.bright = Float.parseFloat(f[5]);
+                if (f.length > 6) t.shMed = Float.parseFloat(f[6]);
+                if (f.length > 9) {
+                    t.midT = Float.parseFloat(f[7]);
+                    t.midA = Float.parseFloat(f[8]);
+                    t.midS = Float.parseFloat(f[9]);
+                }
                 return t;
             } catch (Exception e) {
                 return null;
@@ -101,12 +129,54 @@ final class MergeCore {
         void publish(Tone t);
 
         Tone await();
+
+        /** V0.203 dev17: master - the early part (wb, ccm, fusion exposures) before its fusion. */
+        default void publishEarly(Tone t) {
+        }
+
+        /** V0.203 dev17: camera - the early part (Tone.early) or the full Tone (older master), null = alone. */
+        default Tone awaitEarly() {
+            return await();
+        }
+
+        /** V0.203 dev05: master - its black point level (8-bit luma of the darkest BLACK_PCT %), after its develop. */
+        default void publishBlack(int level) {
+        }
+
+        /** Camera: the master's black point level, or -1 (not received in time: own level). */
+        default int awaitBlack() {
+            return -1;
+        }
+
+        /** V0.205 dev05a: true = this phone waits for the master's rendering (camera), false = it publishes. */
+        default boolean receives() {
+            return false;
+        }
+
+        /** V0.210 dev07 (#68i-b): now in the master's clock (ns), MIN_VALUE = unknown. */
+        default long masterNowNs() {
+            return Long.MIN_VALUE;
+        }
+
+        /** V0.210 dev07 (#68i-b): master - the early part sent; camera - arrived (master clock, ns). */
+        default long earlyNetNs() {
+            return Long.MIN_VALUE;
+        }
     }
 
     ToneLink toneLink;
     private Tone shared;                          // the master's rendering (camera), or null
+    int[] checkCpuPx, checkGpuPx;                 // dev17a: GPU merge "Check", develop differs: both images (before levels)
+    int checkW, checkH;
+    int[] checkMap;                               // dev17b: largest difference per 4x4 block (x8, grey)
+    int checkMapW, checkMapH;
+    private long tWaitLate;                     // V0.203 dev17: camera - ms waited for the full Tone after its fusion
+    private boolean lateMissing;                  // V0.203 dev17: early part received, the full Tone not
     private final float[] wbOwn;
     private final float[] cal;                    // R, G, B factory calibration of this unit
+    private final float[] lensDist, lensIntr;      // V0.204 dev03 (see Meta)
+    private final int[] preCorr;
+    private final Boolean camCorrects, lensWide;
 
     /** The burst's raw frames (row-major Bayer, W*H unsigned 16 bit values). */
     interface Frames {
@@ -208,6 +278,15 @@ final class MergeCore {
         void longMaps(float rk, float lo, float hi, int grow, int featherR, boolean featherCap, boolean clipPixel,
                       int greenR, float greenBlack);
 
+        /** #62 C: the frame's weight plane (and a longer frame's use map / its unwidened clip ramp, when not null) to the CPU. */
+        void readWeights(float[] we, float[] use, float[] use0);
+
+        /** #62 C: the frame's weight plane back to the GPU (after motionBlobs). */
+        void writeWeights(float[] we);
+
+        /** #62 regions: accumulator + weight sum (as readAccumulator gives them) back to the GPU. */
+        void writeAccumulator(float[] acc, float[] wsum);
+
         /** Adds the frame to the accumulator (CPU merge loop: the same formula). */
         void accumulate(boolean isLong, boolean natK, float rk, double kS, double kO, double kR);
 
@@ -231,11 +310,30 @@ final class MergeCore {
         void render(float[] m, float[] clipQ, float[] gmap, float[] lift, float[] toneRatio, int lw4, int lh4,
                     float[][] shading, int shCh, float[] ccm, float minGain, float lk, int cx, int cy, int[] color);
 
+        /** V0.205 dev05 astro light colour: the neutral-white step's target (r, g, b planes per quad) for the next render, or null = white. */
+        void lightTint(float[] t);
+
+        /** #63 step 2: the noise map (half-res sensor grid, 8-bit levels) for chroma + sharpen, or null = old. */
+        void noise(float[] n8, int cx, int cy);
+
         void chroma();
 
         void localContrast(float amount, int r, float eps, float clMax);
 
         void sharpen(float amount);
+
+        /** #63 lens-correcting sharpening of the final image (after the levels; noise map from noise()), in place. */
+        void lensSharpen(int[] px, float k);
+
+        /** V0.210 dev14 (#68n): the GPU program times since the last call (then cleared), "" = none. */
+        default String kernelTimes() {
+            return "";
+        }
+
+        /** V0.210 dev13 (#68k): the last lensSharpen's times ("upload a, gpu b, read c ms"), "" = not measured. */
+        default String lensTimes() {
+            return "";
+        }
 
         void readPixels(int[] out);
 
@@ -252,6 +350,67 @@ final class MergeCore {
 
         void releaseCurrent();
 
+        /** V0.210 dev04 (#68e): ms of weights() spent reading the mean back (since the last call; timing on). */
+        default long takeMeanMs() {
+            return 0;
+        }
+
+        /** V0.210 dev02 (#68): frees the merge-only buffers and opens the fusion planes (context current). */
+        FusionGpu fusion();
+
+        void close();
+    }
+
+    /**
+     * V0.210 dev02 (#68): the heavy per-pixel work of the fusion stage (develop step 4) on the GPU - planes of
+     * w x h floats in GPU memory (GpuFusion; PC bench: FusionSim, the same kernels in Java). MergeCore keeps the
+     * statistics and the decisions; each method is the body of a CPU loop / filter of this class (float maths).
+     */
+    interface FusionGpu {
+        int plane(int w, int h);
+
+        void free(int p);
+
+        void put(int p, float[] a);
+
+        void get(int p, float[] a);
+
+        /** = gauss(): 3 x (horizontal + vertical) box passes, radius max(1, round(0.8 sigma)), clamped edges. */
+        void gauss(int src, int dst, float sigma);
+
+        /** = guidedLog(guide, max(pMin, p)). */
+        void guidedLog(int guide, int p, float pMin, int dst, int r, float eps);
+
+        /** channelSnr's per-pixel part: k = gain per R, G, B; shCh = shading channel (shade null: none); xo = column offset. */
+        void snr(int sr, int sg, int sb, int sw, int dst, float[] k, int[] shCh, int[] xo, float[] shade, int nR,
+                 int rowLen, int sensW, int sensH, float rS, float rO, float[] ccm);
+
+        /** fuseGainFusion weights: v = gam(min(1, lum gk[k])), w = normalised well-exposedness of exposure k. */
+        void fuseVW(int lum, int v, int w, float[] gk, int ne, int k, float inv2s2);
+
+        void down2(int src, int dst);
+
+        /** res += gw (gv - up2(nv)); nv < 0: res += gw gv. */
+        void lapAcc(int res, int gw, int gv, int nv);
+
+        /** dst = up2(o) + res. */
+        void upAdd(int o, int res, int dst);
+
+        void fill(int p, float v);
+
+        /** The fusion gain: min(gmax, degam(fo) / max(lum, eps)). */
+        void fuseGm(int fo, int lum, int dst, float gmax, float eps);
+
+        /** nightClamp's noise limit (ws < 0: weight 1). */
+        void lim0(int ls, int ws, int dst, float rS, float rO, float g0, float vis);
+
+        /** nightClamp's last loop in place on g (cf < 0: no crush); returns {clamped, crushed} pixel counts. */
+        long[] clamp(int g, int fl, int cf, float g0, float lo, float hi);
+
+        /** noiseMap's per-pixel part (ws < 0: weight 1). */
+        void noise(int ls, int ws, int g, int dst, float rS, float rO);
+
+        /** Frees all planes (the GPU state as before). */
         void close();
     }
 
@@ -271,6 +430,8 @@ final class MergeCore {
     // timings of the GPU pre-steps (synchronised: GL calls return before the GPU is done)
     static final boolean GPU_TIMES = !Boolean.getBoolean("noGpuTimes");
     private long gtUp, gtWarm, gtBlack, gtGreen, gtRatio, gtAlign;
+    private long gfWait, gfSmp, gfBias, gfRob, gfMean, gfLong, gfAcc, gfFin, gfRead;    // #68e: per-frame merge times
+    private final StringBuilder gfDone = new StringBuilder();
 
     private long gpuLap(long t0) {
         if (GPU_TIMES) gpu.sync();
@@ -302,6 +463,11 @@ final class MergeCore {
         sceneScale = 1.0 / (m.exposureNs / 1e9 * m.iso / 50.0);
         wbOwn = m.wb.clone();
         cal = m.cal.clone();
+        lensDist = m.lensDist;
+        lensIntr = m.lensIntr;
+        preCorr = m.preCorr;
+        camCorrects = m.camCorrects;
+        lensWide = m.lensWide;
         setWb(m.wb);
     }
 
@@ -310,7 +476,20 @@ final class MergeCore {
         return i == 0 ? cal[0] : i == 3 ? cal[2] : cal[1];
     }
 
+    private final float[] wbUsed = new float[4];
+
+    /** V0.209 dev02 (#70): the white balance (r, g_even, g_odd, b) the develop uses - for the DNG. */
+    float[] wbUsed() {
+        return wbUsed.clone();
+    }
+
+    /** V0.209 dev02 (#70): the colour matrix (rows, white-balanced camera RGB -> linear sRGB) - for the DNG. */
+    float[] ccmUsed() {
+        return ccm.clone();
+    }
+
     private void setWb(float[] wb) {
+        System.arraycopy(wb, 0, wbUsed, 0, 4);
         float gg = (wb[1] + wb[2]) / 2;
         for (int i = 0; i < 4; i++) gain[i] = color[i] == 0 ? wb[0] : color[i] == 2 ? wb[3] : gg;
         minGain = Math.min(gain[0], Math.min(gain[1], Math.min(gain[2], gain[3])));
@@ -378,13 +557,35 @@ final class MergeCore {
 
     private float[] mergeImpl(Frames frames, int n, int refIdx, float[][] wsumOut, float[] expRatio) {
         long t0 = now();
+        // V0.210 dev05 (#68e-b): the GPU (context, programs, buffers: 0.3 - 0.8 s on the 7a) starts on its own thread
+        // while the reference is prepared below (the same conditions as the GPU block further down)
+        final boolean newRobust0 = noiseS != null && noiseO != null && !Boolean.getBoolean("oldRobust");
+        final boolean noiseModel0 = noiseS != null && noiseO != null && noiseS.length > refIdx;
+        final boolean lowB0 = astro && Boolean.getBoolean("clipBound");
+        final boolean regions0 = blobOn() && newRobust0 && noiseModel0 && n > 1 && !Boolean.getBoolean("noRegions");
+        final boolean fmOn0 = FREQ_MERGE && plusMode && noiseModel0 && !lowB0 && !regions0;
+        closeGpu();
+        GpuStart gs = null;
+        if (!fmOn0 && newRobust0 && noiseModel0 && !lowB0 && gpuMode > 0 && gpuFactory != null
+                && System.getProperty("dbgRow") == null && !Boolean.getBoolean("robStats")) {
+            closeStaleGpu();
+            gs = new GpuStart(gpuFactory, W, H, TILE, black, bayerOrder());
+        }
+        final StringBuilder rp = new StringBuilder();     // #68e-b: reference preparation times
+        long tl = now();
         short[] buf = new short[W * H];
         long tRead = 0, tAlign = 0, tWeight = 0, tAcc = 0, ts;
         ts = now();
         frames.read(refIdx, buf);
+        rp.append("read ").append(now() - tl);
+        tl = now();
         int warmFixed = fixWarm(buf, refIdx);
+        rp.append(", warm ").append(now() - tl);
+        tl = now();
         StringBuilder blackLog = new StringBuilder();
         fixBlack(buf, refIdx, blackLog);
+        rp.append(", black ").append(now() - tl);
+        tl = now();
         Raw rr = new Raw(buf);
         tRead += now() - ts;
         float[] acc = new float[W * H];
@@ -396,6 +597,8 @@ final class MergeCore {
         IntStream.range(0, H).parallel().forEach(y -> {
             for (int x = 0; x < W; x++) acc[y * W + x] = rr.get(y, x);
         });
+        rp.append(", copy ").append(now() - tl);
+        tl = now();
         float[] refG = greenHalf(rr);
         // (3x3 median of the reference: only the old motion weights use it - memory)
         boolean oldW = noiseS == null || noiseO == null || Boolean.getBoolean("oldRobust");
@@ -417,12 +620,16 @@ final class MergeCore {
                 }
             });
         }
+        rp.append(", green + edges ").append(now() - tl);
+        tl = now();
         float[] wsum = new float[W2 * H2];
         Arrays.fill(wsum, 1f);
         // reference colour planes at half resolution (one value per Bayer quad, black subtracted)
         // and their local 3x3 means / variances: the per-pixel robustness (step 3)
         final boolean newRobust = noiseS != null && noiseO != null && !Boolean.getBoolean("oldRobust");
         final float[][] refPl = newRobust ? quadPlanes(rr, null, 1f, 0f, 0f) : null;
+        rp.append(", planes ").append(now() - tl);
+        tl = now();
         // (their 3x3 means / variances are computed on the fly in robustWeights - storing them took
         // 96 MB for the whole merge: out of memory on the phone, 2026-11-17)
         // noise of the reference per quad (DN^2), from its local mean (a noisy value would bias it)
@@ -436,6 +643,15 @@ final class MergeCore {
         } else {
             refVar = null;
         }
+        rp.append(", noise ").append(now() - tl);
+        tl = now();
+        // #62 regions: moving areas from ONE best frame, after the merge (frames kept open until then)
+        final boolean regions = blobOn() && newRobust && noiseModel && n > 1 && !Boolean.getBoolean("noRegions");
+        rgSeed = regions ? new byte[n][] : null;
+        rgClip = regions ? new byte[n][] : null;
+        final int[][][][] rgSh = regions ? new int[n][][][] : null;
+        final float[] rgRk = regions ? new float[n] : null;
+        if (regions) rgClip[refIdx] = clipQuarter(rr);
         // GPU (item 21): weights + long-frame maps + accumulation on the graphics chip; the
         // accumulator stays there until the end (gpuMode 1). Check (2): the CPU does everything as
         // before and its result is used, the GPU runs alongside and is compared.
@@ -444,26 +660,35 @@ final class MergeCore {
         gpuMaxD = gpuSumD = 0;
         gpuBad = gpuN = 0;
         String gpuNote = "";
-        if (newRobust && noiseModel && lowBound == null && gpuMode > 0 && gpuFactory != null
-                && System.getProperty("dbgRow") == null && !Boolean.getBoolean("robStats")) {
+        final boolean fmOn = FREQ_MERGE && plusMode && noiseModel && lowBound == null && !regions;
+        if (gs != null) {
             long tg = now();
             try {
-                closeStaleGpu();
-                gpu = gpuFactory.create(W, H, TILE, black, bayerOrder());
+                gpu = gs.await();                         // #68e-b: started at the beginning (own thread)
                 synchronized (MergeCore.class) {
                     openGpu = gpu;
                 }
+                gpu.makeCurrent();
                 long tr = now();
+                rp.append(", gpu wait ").append(tr - tg);
                 gpu.setReference(refPl, buf, refVar);
-                gpuNote = String.format(java.util.Locale.US, " [gpu %s, start %d ms, reference %d ms]", gpu.info(),
-                        now() - tg, now() - tr);
+                rp.append(", upload ").append(now() - tr);
+                gpuNote = String.format(java.util.Locale.US, " [gpu %s, start %d ms (own thread, waited %d ms), reference %d ms]",
+                        gpu.info(), gs.ms, tr - tg, now() - tr);
             } catch (Throwable e) {
                 gpuNote = " [gpu failed: " + e + "]";
                 closeGpu();
             }
+            gs = null;
         }
+        tl = now();
         StringBuilder lg = new StringBuilder();
-        frames.release(refIdx);
+        final FreqMerge fm = fmOn ? new FreqMerge(rr, refG, noiseS[refIdx], noiseO[refIdx]) : null;
+        final float[] subRefGb = SUB_ALIGN && !fmOn && noiseModel ? gauss(refG, W2, H2, 1f) : null;
+        rp.append(", sub ").append(now() - tl).append(String.format(java.util.Locale.US, "; first frame from %.2f s",
+                (now() - t0) / 1000.0));
+        if (fm != null) lg.append(" [freq merge, tile ").append(FM_T).append(", c ").append(FM_C).append(']');
+        if (!regions) frames.release(refIdx);
         // frames in order of their light (the bracketing chain: fast -> longer -> longest)
         Integer[] order = new Integer[n];
         for (int k = 0; k < n; k++) order[k] = k;
@@ -479,7 +704,10 @@ final class MergeCore {
                 frames.release(k);
                 continue;
             }
-            if (!frames.has(k)) continue;                     // (merge during the capture: may wait)
+            long tWaitK = now();
+            boolean hasK = frames.has(k);                     // (merge during the capture: may wait)
+            gfWait += now() - tWaitK;
+            if (!hasK) continue;
             ts = now();
             final boolean natK = noMotion != null && k < noMotion.length && noMotion[k];
             final float gbk = (black[0] + black[1] + black[2] + black[3]) / 4;
@@ -523,6 +751,18 @@ final class MergeCore {
                 }
             }
             Pre pr = cp != null ? cp : gp;
+            if (Boolean.getBoolean("shiftDump")) {          // #63 bench diagnostics: tile shifts (dy,dx)
+                StringBuilder sd = new StringBuilder("SHIFTS " + k + "\n");
+                for (int[][] row : pr.sh) {
+                    for (int[] t : row) sd.append(String.format(java.util.Locale.US, "%3d,%-3d", t[0], t[1]));
+                    sd.append('\n');
+                }
+                System.out.print(sd);
+            }
+            if (regions) {
+                rgSh[k] = pr.sh;
+                rgRk[k] = pr.rk;
+            }
             if (cp != null) {
                 tRead += cp.tRead;
                 tAlign += cp.tAlign;
@@ -536,6 +776,31 @@ final class MergeCore {
             final boolean isLong = rk > 1f;
             final int[][][] sh = pr.sh;
             ts = now();
+            subSh = null;
+            subGrid = null;
+            final boolean lt = LONG_REF && LONG_REF_SUB && isLong && cst.longTarget != null && r != null && g != null && fm == null
+                    && (gpu == null || gpuMode == 2);
+            if (lt || subRefGb != null && r != null && g != null && fm == null && (gpu == null || gpuMode == 2)) {
+                double[] st = new double[2];
+                // L2 bench: a long frame is refined against the first long frame (clean) - its noise in reference units
+                float[][] grid = lt ? refineShifts(gauss(g, W2, H2, 1f), cst.longTarget, sh, 1f,
+                        noiseS[refIdx] / cst.prevLongR, noiseO[refIdx] / (cst.prevLongR * cst.prevLongR), st)
+                        : refineShifts(gauss(g, W2, H2, 1f), subRefGb, sh, rk, noiseS[refIdx], noiseO[refIdx], st);
+                subGrid = grid;
+                subSh = sh;
+                lg.append(String.format(java.util.Locale.US, " [sub %.2f, %d%%]", st[0], Math.round(100 * st[1])));
+                tAlign += now() - ts;
+                ts = now();
+            }
+            if (fm != null && r != null) {                    // #63 point 3: frequency-domain merge
+                double u = fm.addFrame(r, g, sh, rk);
+                tAcc += now() - ts;
+                cpuMs += now() - ts;
+                frames.release(k);
+                lg.append(String.format(java.util.Locale.US, " %d:%.2f", k, u));
+                if (fm.subN > 0) lg.append(String.format(java.util.Locale.US, "(sub %.2f)", fm.subSum / fm.subN));
+                continue;
+            }
             // aligned green - reference, blurred
             final float clipG = (CLIP_USE_LO * white - gbk) / rk;   // longer frame's clip level (reference units)
             // weights per Bayer quad: the per-pixel robustness (newRobust), else the old quarter-
@@ -563,9 +828,10 @@ final class MergeCore {
                 }
             }            if (!cpuDo) {
                 tWeight += now() - ts;
-                frames.release(k);
-                lg.append(String.format(java.util.Locale.US, " %d:%.2f%s", k, wm,
-                        isLong ? String.format(java.util.Locale.US, "(long x%.1f)", rk) : ""));
+                if (!regions) frames.release(k);
+                lg.append(String.format(java.util.Locale.US, " %d:%.2f%s%s", k, wm,
+                        isLong ? String.format(java.util.Locale.US, "(long x%.1f)", rk) : "", natK ? "(natural)" : ""));
+                gfDone.append(String.format(java.util.Locale.US, " %.2f", (now() - t0) / 1000.0));   // #68e
                 continue;
             }
             ts = now();
@@ -604,8 +870,10 @@ final class MergeCore {
             final double kO = noiseModel ? noiseO[Math.min(k, noiseO.length - 1)] : 0;
             final double kR = white - gbk;
             final float[] use;
+            float[] u0Keep = null;                        // #62 regions: the unwidened clip ramp
             if (isLong) {
                 final float[] u0 = new float[W2 * H2];
+                u0Keep = u0;
                 final float lo = CLIP_USE_LO * white, hi = CLIP_USE_HI * white;
                 IntStream.range(0, H2).parallel().forEach(qy -> {
                     for (int qx = 0; qx < W2; qx++) {
@@ -641,8 +909,13 @@ final class MergeCore {
             } else {
                 use = null;
             }
+            // #62 C: moving things whole (only with the per-pixel test + noise model - the phones always
+            // have it; the old tile weights reject scattered tiles from noise alone: bench s1, s6)
+            if (!natK && newRobust && blobOn()) blobNote(lg, motionBlobs(we, use, u0Keep, k));
             // accumulate the aligned Bayer quads
+            final boolean cubOn = SUB_CUBIC && subGrid != null;
             IntStream.range(0, H2).parallel().forEach(qy -> {
+                final float[][] cub = cubOn ? new float[2][4] : null;
                 for (int qx = 0; qx < W2; qx++) {
                     if (lowBound != null && isLong) {
                         // nearest pixel of the aligned frame: clipped -> lower bound (reference units)
@@ -679,6 +952,21 @@ final class MergeCore {
                     for (int d = 0; d < 4; d++) {
                         int yy = 2 * sy + d / 2, xx = 2 * sx + d % 2;
                         float v = w00 * r.get(yy, xx) + w01 * r.get(yy, xx + 2) + w10 * r.get(yy + 2, xx) + w11 * r.get(yy + 2, xx + 2);
+                        if (cub != null) {                    // #63 sub-pixel: Catmull-Rom, clamped to the 2x2
+                            float[] wy = cub[0], wx = cub[1];
+                            if (d == 0) { crW(ay, wy); crW(ax, wx); }
+                            float cv = 0;
+                            for (int a = 0; a < 4; a++) {
+                                int ry = 2 * Math.max(0, Math.min(H2 - 1, sy - 1 + a)) + d / 2;
+                                float rowv = 0;
+                                for (int b = 0; b < 4; b++)
+                                    rowv += wx[b] * r.get(ry, 2 * Math.max(0, Math.min(W2 - 1, sx - 1 + b)) + d % 2);
+                                cv += wy[a] * rowv;
+                            }
+                            int p00 = r.get(yy, xx), p01 = r.get(yy, xx + 2), p10 = r.get(yy + 2, xx), p11 = r.get(yy + 2, xx + 2);
+                            float lo = Math.min(Math.min(p00, p01), Math.min(p10, p11)), hi = Math.max(Math.max(p00, p01), Math.max(p10, p11));
+                            v = SUB_CLAMP ? Math.max(lo, Math.min(hi, cv)) : cv;
+                        }
                         if (isLong) {                         // scaled to the reference exposure, weight x rk
                             float bk = black[d];
                             v = wk * (bk + (v - bk) / rk);
@@ -690,9 +978,23 @@ final class MergeCore {
             });
             tAcc += now() - ts;
             cpuMs += now() - ts;
-            frames.release(k);
-            lg.append(String.format(java.util.Locale.US, " %d:%.2f%s", k, wm,
-                    isLong ? String.format(java.util.Locale.US, "(long x%.1f)", rk) : ""));
+            if (!regions) frames.release(k);
+            lg.append(String.format(java.util.Locale.US, " %d:%.2f%s%s", k, wm,
+                    isLong ? String.format(java.util.Locale.US, "(long x%.1f)", rk) : "", natK ? "(natural)" : ""));
+        }
+        if (regions) {                                    // #62: moving areas from ONE best frame
+            long tr = now();
+            try {
+                boolean onGpu = gpu != null && gpuMode == 1;
+                if (onGpu) gpu.readAccumulator(acc, wsum);
+                String note = moveRegions(frames, n, refIdx, buf, acc, wsum, rgSh, rgRk, refQ);
+                if (onGpu && !note.isEmpty()) gpu.writeAccumulator(acc, wsum);
+                if (!note.isEmpty()) lg.append(note).append(String.format(java.util.Locale.US, " (%d ms)", now() - tr));
+            } catch (Throwable e) {
+                lg.append(" [regions failed: ").append(e).append(']');
+            }
+            for (int k = 0; k < n; k++) frames.release(k);
+            rgSeed = rgClip = null;
         }
         // end of the merge: division, hot pixels, adaptive denoise - on the GPU (On), or the CPU
         // (Off, Check: the GPU's result compared below)
@@ -704,13 +1006,17 @@ final class MergeCore {
         if (gpu != null) {
             long tg = now();
             try {
+                long tq = now();
                 int[] c = gpu.finishMerge(doHot, !Boolean.getBoolean("oldHot"), WARM_NEIGHBOUR, doDen,
                         doDen ? noiseS[refIdx] : 0, doDen ? noiseO[refIdx] : 0, DEN_K, DEN_SPACE, DEN_MIN,
                         white - (black[0] + black[1] + black[2] + black[3]) / 4.0);
+                gfFin += gpuLap(tq);
                 if (gpuMode == 2) {
                     gpuCnt = c;
                 } else {
+                    tq = now();
                     gpu.readAccumulator(acc, wsum);
+                    gfRead += now() - tq;
                     hot = c[0];
                     den = c[1];
                     gpuDone = true;
@@ -722,7 +1028,10 @@ final class MergeCore {
             }
             gpuMs += now() - tg;
         }
-        if (!gpuDone) {
+        if (fm != null) {
+            fm.finish(acc, wsum);
+            if (Boolean.getBoolean("fmWsN")) Arrays.fill(wsum, (float) fm.n);   // bench: develop as for a full average
+        } else if (!gpuDone) {
             IntStream.range(0, H).parallel().forEach(y -> {
                 for (int x = 0; x < W; x++) acc[y * W + x] /= wsum[(y / 2) * W2 + x / 2];
             });
@@ -744,7 +1053,8 @@ final class MergeCore {
         if (!gpuDone) {
             long tc = now();
             hot = doHot ? removeHotPixels(acc) : 0;
-            den = doDen ? adaptiveDenoise(acc, wsum, noiseS[refIdx], noiseO[refIdx]) : 0;
+            if (fm != null) den = FM_WIENER ? fm.wiener(acc) : 0;
+            else den = doDen ? adaptiveDenoise(acc, wsum, noiseS[refIdx], noiseO[refIdx]) : 0;
             cpuMs += now() - tc;
             if (gpu != null && gpuMode == 2) {
                 try {
@@ -785,8 +1095,16 @@ final class MergeCore {
         if (gpuRan && GPU_TIMES) {
             gpuNote += String.format(java.util.Locale.US, " [gpu pre: upload %d, warm %d, black %d, green %d, ratio %d,"
                     + " align %d ms]", gtUp, gtWarm, gtBlack, gtGreen, gtRatio, gtAlign);
+            // V0.210 dev04 (#68e): where the merge's time goes (per frame, summed) and when each frame was done
+            gpuNote += String.format(java.util.Locale.US, " [gpu frame: waiting for frames %d, samples %d, bias %d,"
+                    + " weights %d (mean read %d), long maps %d, accumulate %d; end: finish %d, read back %d ms;"
+                    + " frames done at (s)%s]", gfWait, gfSmp, gfBias, gfRob, gfMean, gfLong, gfAcc, gfFin, gfRead, gfDone);
+            gpuNote += " [reference prep (ms): " + rp + "]";
+            if (gpu != null) gpuNote += " [#68n merge gpu programs (ms, all frames): " + gpu.kernelTimes() + "]";
         }
         gtUp = gtWarm = gtBlack = gtGreen = gtRatio = gtAlign = 0;
+        gfWait = gfSmp = gfBias = gfRob = gfMean = gfLong = gfAcc = gfFin = gfRead = 0;
+        gfDone.setLength(0);
         gpuAccCmp = null;
         gpuCnt = null;
         gpuPreShiftDiff = gpuPreTiles = gpuPreBlackDiff = gpuPreWarmDiff = 0;
@@ -807,7 +1125,7 @@ final class MergeCore {
     static final float SHOULDER = 0.80f;      // linear output: highlight compression above this
     static final boolean OLD_SHOULDER = Boolean.getBoolean("oldShoulder");   // bench test switch
     static final double FUSE_HI = 0.80;      // shortest synthetic exposure: the 99.5 % point here
-    static final double FUSE_TARGET = 0.18;   // brightest synthetic exposure: the median here (mid-grey)
+    static final double FUSE_TARGET = Double.parseDouble(System.getProperty("fuseTarget", "0.18"));   // brightest synthetic exposure: the median here (mid-grey); bench switch #63 night noise test
     // output median (EV below white) = BRIGHT_A + BRIGHT_DR * contrast EV (99.5 % / median)
     //   + BRIGHT_DARK * max(0, 2 - log2 scene light level): fitted on Google night mode, test set
     //   2026-11-15 (6 scenes: lamp at night .. overcast outdoors .. dim corridor), within ~0.7 EV
@@ -826,10 +1144,39 @@ final class MergeCore {
     // finishing
     static final float CONTRAST = 0.35f;      // S-curve strength on the sRGB-encoded image
     static final float SATURATION = 1.15f;
+    static final float FUSE_CHMAX = Float.parseFloat(System.getProperty("fuseMax", "1"));   // #63: 1 = brightest channel, 0 = luminance (before)
     static final float TONE_MAX = Float.parseFloat(System.getProperty("toneMax", "1"));   // 0 luminance (before 2026-11-19) .. 1 max channel
     static final float TONE_SIGMA = Float.parseFloat(System.getProperty("toneSigma", "3"));   // half-res px
     static final float TONE_RATIO_MAX = 6f;
     private float[] toneRatio;                    // develop: smoothed max channel / luminance (half res)
+    private volatile Thread trThread;             // V0.210 dev13 (#68l)
+    private volatile Object[] trBox;
+
+    /** #68l: the tone ratio thread's result in toneRatio (waits for it). */
+    private void joinToneRatio() {
+        Thread t = trThread;
+        if (t == null) return;
+        long tw = now();
+        try {
+            t.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("tone ratio interrupted");
+        }
+        trThread = null;
+        Object[] box = trBox;
+        trBox = null;
+        trWaitMs += now() - tw;
+        if (box[1] != null) {
+            Throwable e = (Throwable) box[1];
+            if (e instanceof RuntimeException) throw (RuntimeException) e;
+            if (e instanceof Error) throw (Error) e;
+            throw new IllegalStateException(e);
+        }
+        toneRatio = (float[]) box[0];
+    }
+
+    private long trWaitMs;
 
     private static final float[] SRGB = new float[4097];
 
@@ -846,6 +1193,7 @@ final class MergeCore {
     }
 
     private float[] clipQ;                        // per Bayer quad: max raw level / white (dilated, blurred)
+    private float[] lightTint;                    // astro light colour: r, g, b planes per quad (max 1), or null
 
     /**
      * Develops the merged Bayer data (modified in place) into an ARGB crop [cx, cy, cw, ch] of the
@@ -853,8 +1201,21 @@ final class MergeCore {
      */
     int[] develop(float[] m, float[] wsum, int cx, int cy, int cw, int ch) {
         long t0 = now();
-        shared = toneLink != null ? toneLink.await() : null;
+        dvProf = new StringBuilder();
+        dvLast = dvT0 = t0;
+        earlyNote = "";
+        earlySentPending = false;
+        // V0.203 dev17: the early part is enough until the fusion is done (fuseGain waits for the rest)
+        String w0 = toneLink != null && toneLink.receives() ? wall() : null;
+        long m0 = w0 != null ? toneLink.masterNowNs() : Long.MIN_VALUE;
+        shared = toneLink != null ? toneLink.awaitEarly() : null;
         long tWait = now() - t0;
+        if (w0 != null) earlyNote = ", #68i master's early rendering: waited from " + w0 + " to " + wall()
+                + (shared != null ? "" : " (not received)") + "; master clock (s): waited " + mt(m0) + " .. "
+                + mt(toneLink.masterNowNs()) + ", arrived " + mt(toneLink.earlyNetNs());
+        dvLap("wait master");
+        tWaitLate = 0;
+        lateMissing = false;
         if (shared != null) {
             // the master's white balance is shared for the REFERENCE camera (its gains x its
             // calibration); this unit's sensor differs slightly (white card test 2026-11-16: two
@@ -863,6 +1224,24 @@ final class MergeCore {
             for (int i = 0; i < 4; i++) w[i] = shared.wb[i] / calOfWb(i);
             setWb(w);
             System.arraycopy(shared.ccm, 0, ccm, 0, 9);
+        }
+        int pr = 0, pb = 0, pg1 = -1, pg2 = -1;
+        for (int i = 0; i < 4; i++) {
+            if (color[i] == 0) pr = i;
+            else if (color[i] == 2) pb = i;
+            else if (pg1 < 0) pg1 = i;
+            else pg2 = i;
+        }
+        final int fr = pr, fb = pb, fg1 = pg1, fg2 = pg2;
+        // V0.210 dev10 (#68i-e): the fusion statistics (+ the master's early rendering) straight from the merged data:
+        // the luminance of every 7th half-res pixel with the same per-pixel code as steps 2 + 3 (levelOf, lumOf) -
+        // the same values, ~0.3 s sooner (the camera phones wait less). Astro / bench "flatten": after step 3 as before.
+        boolean early = !astro && System.getProperty("flatten") == null && !Boolean.getBoolean("lateStats");
+        if (early) {
+            devWsum = wsum;
+            fsReady = false;
+            fusionStats(lum7Raw(m, fr, fb, fg1, fg2), W2 * H2);
+            dvLap("fusion stats (early)");
         }
         // ---- 1. near-clipped quads (any channel >= 80 % of white): rendered neutral white later
         // (a clipped green next to an unclipped red gives pink edges otherwise)
@@ -889,49 +1268,80 @@ final class MergeCore {
             }
         });
         clipQ = gauss(cd, W2, H2, 2f);
+        // V0.205 dev05: astro light colour - clipped cores coloured from their glow (bench 2026-12-12)
+        lightTint = null;
+        String lightNote = astro && lightColour > 0 ? lightRecon(m, cd) : "";
+        dvLap("clip map");
         // ---- 2. black / white level, white balance (soft knee where the first channel clips),
         // lens shading
         IntStream.range(0, H).parallel().forEach(y -> {
             float[] sr = shadingAt(shading, y);
-            for (int x = 0; x < W; x++) {
-                int p = (y % 2) * 2 + x % 2;
-                float v = (m[y * W + x] - black[p]) / (white - black[p]) * gain[p];
-                float k0 = 0.85f * minGain;
-                if (v > k0) v = k0 + 0.15f * minGain * (float) Math.tanh((v - k0) / (0.15f * minGain));
-                if (sr != null) v *= shadeGain(sr, p, x);
-                m[y * W + x] = v;
-            }
+            for (int x = 0; x < W; x++) m[y * W + x] = levelOf(m[y * W + x], (y % 2) * 2 + x % 2, x, sr);
         });
-        // ---- 3. half-resolution luminance (linear sRGB) for the tone mapping
-        int pr = 0, pb = 0, pg1 = -1, pg2 = -1;
-        for (int i = 0; i < 4; i++) {
-            if (color[i] == 0) pr = i;
-            else if (color[i] == 2) pb = i;
-            else if (pg1 < 0) pg1 = i;
-            else pg2 = i;
+        if (System.getProperty("flatten") != null) {      // bench only: a synthetic low-contrast (foggy) scene
+            float c = Float.parseFloat(System.getProperty("flatten"));
+            int nsm = m.length / 13;
+            float[] sm = new float[nsm];
+            for (int i = 0; i < nsm; i++) sm[i] = m[i * 13];
+            Arrays.sort(sm);
+            final float mm = Math.max(1e-4f, sm[nsm / 2]);
+            IntStream.range(0, m.length).parallel().forEach(i -> m[i] = mm * (float) Math.pow(Math.max(1e-6f, m[i]) / mm, c));
         }
-        final int fr = pr, fb = pb, fg1 = pg1, fg2 = pg2;
+        dvLap("levels");
+        // ---- 3. half-resolution luminance (linear sRGB) for the tone mapping
         float[] lum = new float[W2 * H2];
         IntStream.range(0, H2).parallel().forEach(qy -> {
             for (int qx = 0; qx < W2; qx++) {
                 int o = 2 * qy * W + 2 * qx;
                 float r = m[o + (fr / 2) * W + fr % 2], b = m[o + (fb / 2) * W + fb % 2];
                 float g = (m[o + (fg1 / 2) * W + fg1 % 2] + m[o + (fg2 / 2) * W + fg2 % 2]) / 2;
-                float lr = ccm[0] * r + ccm[1] * g + ccm[2] * b;
-                float lg = ccm[3] * r + ccm[4] * g + ccm[5] * b;
-                float lb = ccm[6] * r + ccm[7] * g + ccm[8] * b;
-                lum[qy * W2 + qx] = Math.max(0, 0.2126f * lr + 0.7152f * lg + 0.0722f * lb);
+                lum[qy * W2 + qx] = lumOf(r, g, b);
             }
         });
         // colour ratio for the brightness curve (item 24, 2026-11-19): brightest channel / luminance of
         // the SMOOTHED half-res colour - a saturated colour is not darkened like a shadow, while noise
         // (averaged out here) does not lift dark parts (the per-pixel max channel: +50 % noise, #84)
-        toneRatio = TONE_MAX > 0 ? toneRatioOf(m, fr, fb, fg1, fg2) : null;
+        dvLap("luminance");
+        if (!early) {
+            devWsum = wsum;
+            fsReady = false;
+            fusionStats(lum7(lum), lum.length);       // V0.210 dev07 (#68i-a): early rendering sent from here
+            dvLap("fusion stats");
+        }
+        // V0.210 dev13 (#68l): the tone ratio on its own thread (first needed at the mid anchor, then the render):
+        // in parallel with the GPU fusion steps; the same values
+        toneRatio = null;
+        trThread = null;
+        if (TONE_MAX > 0) {
+            final float[] mm = m;
+            final Object[] box = new Object[2];        // this develop's result / error (a stale thread can not mix in)
+            trBox = box;
+            trThread = new Thread(() -> {
+                try {
+                    box[0] = toneRatioOf(mm, fr, fb, fg1, fg2);
+                } catch (Throwable e) {
+                    box[1] = e;
+                }
+            }, "tone-ratio");
+            trThread.start();
+        }
+        dvLap("tone ratio started");
         long t1 = now();
         // ---- 4. exposure fusion -> gain per half-res pixel, then one global factor: the median
         // where Google puts it (darker for night scenes and for very high contrast)
         devWsum = wsum;
+        // V0.208 dev05 (user 2026-12-13: "noisy objects should not be kept in 3D", SNR 2..5 approved on #154):
+        // HDR+ only - not Astro (faint stars are low-SNR by nature)
+        fuseGpuStart(lum, wsum);                      // V0.210 dev02 (#68): the fusion maps on the GPU
+        dvLap(fz != null ? "| gpu upload" : "| cpu fusion");
+        crushSnr = CRUSH_HI > 0 && CRUSH_CH && refNoiseS > 0 && wsum != null && lightRule() && !astro
+                ? channelSnr(m, wsum, fr, fb, fg1, fg2) : null;
+        dvLap("snr");
         final float[] gmap = fuseGain(lum, W2, H2);
+        dvLap("mid anchor");
+        fuseLog += lightNote;
+        if (GAIN_SMOOTH > 0) smoothGain(gmap, lum, W2, H2);
+        dvLap("smooth gain");
         {
             int ns = (lum.length + 6) / 7;
             float[] s = new float[ns], f = new float[ns];
@@ -959,27 +1369,68 @@ final class MergeCore {
             // brightness curve y = x * k^(1 - sqrt(x)): factor k for the dark and middle tones, 1 at
             // white (highlights stay where the fusion put them); k so that the median hits the target
             bright = (float) Math.pow(target / fmed, 1 / (1 - Math.sqrt(fmed)));
+            if (lightRule()) {
+                // #63 light rule: no night darkening, the light decides; night step 1: darker towards the scene-light
+                // target when even the unlifted fusion is brighter than it (k <= 1: highlights stay)
+                bright = !Double.isNaN(nightTarget) && NIGHT_DARK ? (float) Math.min(1,
+                        Math.pow(nightTarget / fmed, 1 / (1 - Math.sqrt(fmed)))) : 1f;
+            }
             fuseLog += String.format(java.util.Locale.US, ", contrast %.1f EV, light %.1f, median -> %.1f EV (k %.2f)",
-                    dr, lv, -ev, bright) + fuseDarkLog;
+                    dr, lv, -ev, bright) + fuseDarkLog + nightLog + clampLog;
         }
         if (shared != null) {
             bright = shared.bright;
-            fuseLog += String.format(java.util.Locale.US, ", SHARED rendering from the master (waited %d ms, k %.2f)",
-                    tWait, bright);
+            fuseLog += String.format(java.util.Locale.US, ", SHARED rendering from the master (waited %d + %d ms, k %.2f)",
+                    tWait, tWaitLate, bright);
+        } else if (lateMissing) {
+            fuseLog += String.format(java.util.Locale.US, ", master's brightness not received (waited %d + %d ms): own", tWait, tWaitLate);
+        } else if (toneLink != null && toneLink.receives()) {
+            // V0.205 dev05a: a camera that waited in vain said "rendering published" (#120, weak Wi-Fi)
+            fuseLog += String.format(java.util.Locale.US, ", master's rendering not received (waited %d ms): own", tWait);
         } else if (toneLink != null) {
             Tone t = new Tone();
+            if (!Boolean.getBoolean("noShadow")) {
+                shMedOwn = median(blockLevels(lum, gmap, (float) (Math.log(bright) / Math.log(2))));
+                t.shMed = shMedOwn;
+            }
             for (int i = 0; i < 4; i++) t.wb[i] = wbOwn[i] * calOfWb(i);    // for the reference camera
             System.arraycopy(ccm, 0, t.ccm, 0, 9);
             t.g0 = fuseG0;
             t.step = fuseStep;
             t.ne = fuseNe;
             t.bright = bright;
+            t.midT = midT;
+            t.midA = midA;
+            t.midS = midS;
             toneLink.publish(t);
             fuseLog += ", rendering published";
         }
+        dvLap("brightness + tone");
+        // V0.210 dev11 (#68i-f): the noise map after the rendering is published (the Tone does not use it) - the
+        // camera phones wait less for the master's full rendering
+        noise8 = NOISE_DN && refNoiseS > 0 && (lightRule() || astro) ? noiseMap(lum, gmap, W2, H2) : null;
+        dvLap("noise map");
+        fuseGpuEnd();
+        dvLap("gpu close");
         final float lk = (float) (Math.log(bright) / Math.log(2));
-        final float[] lift = Boolean.getBoolean("noShadow") ? null : shadowLift(lum, gmap, wsum, lk);
+        float shMedUse = shared != null && !Float.isNaN(shared.shMed) ? shared.shMed : shMedOwn;   // dev05
+        if (shared != null && !Float.isNaN(shared.shMed)) fuseLog += ", shadow level SHARED";
+        final float[] lift = Boolean.getBoolean("noShadow") || midT >= 1 ? null : shadowLift(lum, gmap, wsum, lk, shMedUse);
+        if (lift != null && midT > 0) {                   // mid anchor blend: the shadow lift fades out
+            final float keep = 1 - midT;
+            for (int i = 0; i < lift.length; i++) lift[i] = (float) Math.pow(lift[i], keep);
+        }
+        shMedOwn = Float.NaN;
         final int lw4 = (W2 + 3) / 4, lh4 = (H2 + 3) / 4;
+        dvLap("shadow lift");
+        if (earlySentPending) earlyNote += mt(toneLink.earlyNetNs());     // V0.210 dev07 (#68i-b): sent by now
+        earlySentPending = false;
+        fuseLog += " [develop steps (ms): " + dvProf + "]" + earlyNote;    // V0.210 dev06 (#68d, #68i)
+        dvProf = null;
+        earlyNote = "";
+        joinToneRatio();                              // V0.210 dev13 (#68l): before the render (if the mid anchor did not)
+        fuseLog += String.format(java.util.Locale.US, " [#68l tone ratio: waited %d ms]", trWaitMs);
+        trWaitMs = 0;
         long t2 = now();
         // ---- 5. full resolution: demosaic, colour, gain, sRGB + S-curve
         // GPU (item 21): step 5 + chroma denoise + local contrast + sharpening there (On); Check: the
@@ -999,7 +1450,7 @@ final class MergeCore {
                 : CLARITY_AMOUNTS[clLev];
         int sl = Math.max(0, Math.min(SHARP_AMOUNTS.length - 1, nightLook ? Math.min(1, sharpLevel) : sharpLevel));
         boolean sharpOn = SHARP_AMOUNTS[sl] > 0 && !Boolean.getBoolean("noSharpen")
-                && !(astro && !Boolean.getBoolean("astroSharpen"));
+                && !(astro && Boolean.getBoolean("noAstroSharpen"));   // dev19: astro gets the adaptive lens sharpening
         boolean lcOn = clarity > 0 && !astro;
         // the GPU finishes the image unless a CPU-only step comes in between (astro colour fix, bench modes)
         boolean gpuFinish = !(pcR > 0 && wsum != null) && !Boolean.getBoolean("clarityFull")
@@ -1011,7 +1462,7 @@ final class MergeCore {
             long tg = now();
             try {
                 gOut = gpuDevelop(m, gmap, lift, lw4, lh4, lk, cx, cy, cw, ch, gpuFinish,
-                        lcOn ? clarity : 0, sharpOn ? SHARP_AMOUNTS[sl] : 0, gpuMode == 1);
+                        lcOn ? clarity : 0, sharpOn && !LENS_SHARP ? SHARP_AMOUNTS[sl] : 0, gpuMode == 1);
                 tGpu = now() - tg;
             } catch (Throwable e) {
                 gpuDevNote = ", gpu develop failed: " + e;
@@ -1026,13 +1477,51 @@ final class MergeCore {
                 if (Boolean.getBoolean("motionDenoise")) motionDenoise(gOut, cw, ch, wsum, cx, cy);
             } else {
                 fuseLog += finishNote(clarity, clLev, sharpOn, sl);
+                if (sharpOn && LENS_SHARP) {
+                    lensDo = true;
+                    lensNl = noiseN8(cx, cy);
+                    lensAmt = SHARP_AMOUNTS[sl] / SHARP_AMOUNTS[SHARP_DEFAULT];
+                }
             }
+            String renderProf = rdProf == null ? "" : rdProf.toString();
+            rdProf = new StringBuilder();
+            rdLast = now();
+            blackWaitMs = 0;
+            fuseLog += levels(gOut);              // V0.203 dev04 black point + dev07 white point (CPU, 8-bit LUT)
+            rdLap("levels");
+            if (blackWaitMs > 0) rdProf.append(String.format(java.util.Locale.US, " (of which waited for the master's black %d)", blackWaitMs));
+            fuseLog += undistort(gOut, cx, cy, cw, ch);   // V0.204 dev03: lens distortion (before the sharpening)
+            rdLap("undistort");
+            if (lensDo) {                         // #63 lens sharpening after the levels: GPU, else the CPU
+                long tl = now();
+                if (astro) fuseLog += lensSharpen(gOut, cw, ch, lensAmt, lensNl, true);   // dev19: the astro guards are CPU only
+                else try {
+                    gpu.lensSharpen(gOut, LS_K * lensAmt);
+                    fuseLog += String.format(java.util.Locale.US, ", LENS SHARPEN k %.2f (gpu %d ms)", LS_K * lensAmt, now() - tl);
+                } catch (Throwable e) {
+                    fuseLog += ", gpu lens sharpen failed: " + e + " - cpu" + lensSharpen(gOut, cw, ch, lensAmt, lensNl);
+                }
+                lensDo = false;
+                lensNl = null;
+                rdLap("lens sharpen");
+                String lt = gpu != null ? gpu.lensTimes() : "";
+                if (!lt.isEmpty()) rdProf.append(" (").append(lt).append(')');
+            }
+            String kd = gpu != null ? gpu.kernelTimes() : "";   // V0.210 dev14 (#68n)
             closeGpu();
+            if (rdProf != null) {
+                long t = now();
+                rdProf.append(", gpu close ").append(t - rdLast);
+                fuseLog += " [#68k gpu render (ms): " + renderProf + "] [#68k cpu finish (ms): " + rdProf + "]"
+                        + (kd.isEmpty() ? "" : " [#68n develop gpu programs (ms): " + kd + "]");
+                rdProf = null;
+            }
             long t5g = now();
             log += String.format(java.util.Locale.US, ", develop %d ms (prepare %d, fusion %d, gpu %d, cpu finish %d)%s",
                     t5g - t0, t1 - t0, t2 - t1, tGpu, t5g - t3g, fuseLog + gpuDevNote);
             return gOut;
         }
+        final float[] lt = lightTint;
         int[] out = new int[cw * ch];
         IntStream.range(0, ch).parallel().forEach(oy -> {
             int y = cy + oy;
@@ -1058,9 +1547,16 @@ final class MergeCore {
                 if (cl > CLIP_DESAT) {                    // near clipping: towards neutral white
                     float s = Math.min(1f, (cl - CLIP_DESAT) / (0.95f - CLIP_DESAT)), mxc = Math.max(r, Math.max(g, b));
                     s = s * s * (3 - 2 * s);
-                    r += (mxc - r) * s;
-                    g += (mxc - g) * s;
-                    b += (mxc - b) * s;
+                    float tr = 1, tg = 1, tb = 1;       // V0.205 dev05: astro light colour (tint), else white
+                    if (lt != null) {
+                        float fx = (x + 0.5f) / 2 - 0.5f, fy = (y + 0.5f) / 2 - 0.5f;
+                        tr = bilinearAt(lt, 0, W2, H2, fx, fy);
+                        tg = bilinearAt(lt, W2 * H2, W2, H2, fx, fy);
+                        tb = bilinearAt(lt, 2 * W2 * H2, W2, H2, fx, fy);
+                    }
+                    r += (mxc * tr - r) * s;
+                    g += (mxc * tg - g) * s;
+                    b += (mxc * tb - b) * s;
                 }
                 float gn = bilinear(gmap, W2, H2, (x + 0.5f) / 2 - 0.5f, (y + 0.5f) / 2 - 0.5f);
                 // the curve's input: luminance mixed with the brightest channel (TONE_MAX) - with luminance
@@ -1124,26 +1620,98 @@ final class MergeCore {
                 gpuDevNote = String.format(java.util.Locale.US,
                         ", gpu develop check: gpu %d ms; diff max %.0f levels, mean %.4f, %d of %d px > 1 level",
                         tGpu, c[0], c[1] / Math.max(1, c[3]), (long) c[2], (long) c[3]);
+                if (c.length >= 8) gpuDevNote += String.format(java.util.Locale.US,
+                        " (max at x %d y %d: cpu #%06X gpu #%06X)", (int) c[4], (int) c[5], (int) c[6], (int) c[7]);
+                if (c[0] > 8 && c.length >= 8) {     // dev17b diagnostic: crops at the worst pixel + where (small)
+                    int[] gp = new int[cw * ch];
+                    gpu.readPixels(gp);
+                    int bw = (cw + 3) / 4, bh = (ch + 3) / 4;
+                    int[] dm = new int[bw * bh];
+                    for (int y = 0; y < ch; y++)
+                        for (int x = 0; x < cw; x++) {
+                            int a = out[y * cw + x], b = gp[y * cw + x];
+                            int d = Math.max(Math.abs(((a >> 16) & 255) - ((b >> 16) & 255)), Math.max(
+                                    Math.abs(((a >> 8) & 255) - ((b >> 8) & 255)), Math.abs((a & 255) - (b & 255))));
+                            int k = (y / 4) * bw + x / 4;
+                            if (d > dm[k]) dm[k] = d;
+                        }
+                    for (int k = 0; k < dm.length; k++) {
+                        int v = Math.min(255, dm[k] * 8);
+                        dm[k] = 0xFF000000 | v << 16 | v << 8 | v;
+                    }
+                    int cs = Math.min(768, Math.min(cw, ch));
+                    int x0 = Math.max(0, Math.min(cw - cs, (int) c[4] - cs / 2)), y0 = Math.max(0, Math.min(ch - cs, (int) c[5] - cs / 2));
+                    checkCpuPx = new int[cs * cs];
+                    checkGpuPx = new int[cs * cs];
+                    for (int y = 0; y < cs; y++) {
+                        System.arraycopy(out, (y0 + y) * cw + x0, checkCpuPx, y * cs, cs);
+                        System.arraycopy(gp, (y0 + y) * cw + x0, checkGpuPx, y * cs, cs);
+                    }
+                    checkW = checkH = cs;
+                    checkMap = dm;
+                    checkMapW = bw;
+                    checkMapH = bh;
+                    gpuDevNote += String.format(java.util.Locale.US, " (crops from x %d y %d, %d px)", x0, y0, cs);
+                }
             } catch (Throwable e) {
                 gpuDevNote = ", gpu develop compare failed: " + e;
             }
         }
-        closeGpu();
         fuseLog += gpuDevNote;
         // the old "motion denoise" (3x3 median wherever < 3 frames were merged) is off: with the
         // exposure-bracketed burst most bright areas come from the reference alone, so it
         // softened text and fine detail everywhere (test 2026-11-15, paper on the shelf)
         if (Boolean.getBoolean("motionDenoise")) motionDenoise(out, cw, ch, wsum, cx, cy);   // bench switch
+        fuseLog += levels(out);                   // V0.203 dev04 black point (outdoor #29-35) + dev07 white point
+        fuseLog += undistort(out, cx, cy, cw, ch);    // V0.204 dev03: lens distortion (before the sharpening)
+        if (lensDo) {
+            int[] gIn = gpu != null && gpuMode == 2 && !astro ? out.clone() : null;   // check: the GPU on the same input (not astro: no GPU twin)
+            fuseLog += lensSharpen(out, cw, ch, lensAmt, lensNl, astro);
+            if (gIn != null) {
+                try {
+                    long tl = now();
+                    gpu.lensSharpen(gIn, LS_K * lensAmt);
+                    long tg = now() - tl;
+                    int mx = 0;
+                    long bad = 0;
+                    for (int i = 0; i < out.length; i++) {
+                        int a = out[i], b = gIn[i];
+                        int d = Math.max(Math.abs(((a >> 16) & 255) - ((b >> 16) & 255)), Math.max(
+                                Math.abs(((a >> 8) & 255) - ((b >> 8) & 255)), Math.abs((a & 255) - (b & 255))));
+                        if (d > mx) mx = d;
+                        if (d > 1) bad++;
+                    }
+                    fuseLog += String.format(java.util.Locale.US, ", gpu lens check: %d ms, diff max %d, %d of %d px > 1",
+                            tg, mx, bad, out.length);
+                } catch (Throwable e) {
+                    fuseLog += ", gpu lens check failed: " + e;
+                }
+            }
+            lensDo = false;
+            lensNl = null;
+        }
+        closeGpu();
         long t5 = now();
         log += String.format(java.util.Locale.US, ", develop %d ms (prepare %d, fusion %d, pixels %d, chroma %d,"
                 + " motion %d)%s", t5 - t0, t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, fuseLog);
         return out;
     }
 
+    /** The noise map (#63 step 2) at output pixels of the crop at (cx, cy), or null. */
+    private N8 noiseN8(int cx, int cy) {
+        final float[] n8 = noise8;
+        final int nx0 = cx, ny0 = cy;
+        return n8 == null ? null : (x, y) -> bilinear(n8, W2, H2, (x + nx0 + 0.5f) / 2 - 0.5f, (y + ny0 + 0.5f) / 2 - 0.5f);
+    }
+
     /** The finishing steps after step 5 on the CPU (chroma unless done on the GPU, astro colour, local contrast, sharpening). */
     private void finishCpu(int[] out, int cw, int ch, float[] wsum, int cx, int cy, int pcR, float clarity, int cl,
                            boolean lcOn, boolean sharpOn, int sl, boolean chromaDone) {
-        if (!chromaDone) chromaDenoise(out, cw, ch);
+        N8 nl = noiseN8(cx, cy);
+        if (!chromaDone) {
+            if (nl != null) noiseDenoise(out, cw, ch, nl);
+            else chromaDenoise(out, cw, ch);
+        }
         // ASTRO: false colour of tiny lights + glows removed (item 7, option B, 2026-11-17: colour averaged
         // over r = 6 quads over the bright parts, saturation 0.8); bench: -DpointColour=r, -DpcBrightLo/Hi, -DpcSat
         if (pcR > 0 && wsum != null) {
@@ -1152,12 +1720,19 @@ final class MergeCore {
             float sat = System.getProperty("pcSat") != null ? PC_SAT : (astro ? 0.8f : 1f);
             pointColour(out, cw, ch, wsum, cx, cy, pcR, lo, hi, sat);
         }
-        // not in ASTRO: stars are points, the lamp glows are (short-frame) noise there - the
-        // sharpening turned it into black dots (2026-11-17)
+        // local contrast not in ASTRO (sky glow); the sharpening there is the adaptive lens sharpening (dev19) -
+        // the plain one turned lamp glows into black dots / rings (2026-11-17, 2026-12-12)
         // LOCAL CONTRAST before the fine sharpening (bench: -Dclarity=amount overrides the level)
         if (lcOn) localContrast(out, cw, ch, clarity);
-        if (sharpOn) sharpen(out, cw, ch, SHARP_AMOUNTS[sl]);
-        fuseLog += finishNote(clarity, cl, sharpOn, sl);
+        if (sharpOn) {
+            if (LENS_SHARP) {                     // after the levels (its extremes moved the black point)
+                lensDo = true;
+                lensNl = nl;
+                lensAmt = SHARP_AMOUNTS[sl] / SHARP_AMOUNTS[SHARP_DEFAULT];
+            }
+            else sharpen(out, cw, ch, SHARP_AMOUNTS[sl], nl);
+        }
+        fuseLog += finishNote(clarity, cl, sharpOn, sl) + noiseLog;
     }
 
     private String finishNote(float clarity, int cl, boolean sharpOn, int sl) {
@@ -1169,26 +1744,242 @@ final class MergeCore {
      * develop() step 5 + finishing on the GPU. use = the result is used (On): read back; else
      * (Check) only compared with the CPU's image later (gpuCmpPx, after the CPU has finished).
      */
+    // V0.210 dev13 (#68k): GPU render steps (each synced when GPU_TIMES) + the CPU finish, ms since the previous mark
+    private StringBuilder rdProf;
+    private long rdLast, blackWaitMs;
+
+    private void rdLap(String what) {
+        if (rdProf == null) return;
+        if (GPU_TIMES && gpu != null) gpu.sync();
+        long t = now();
+        rdProf.append(rdProf.length() == 0 ? "" : ", ").append(what).append(' ').append(t - rdLast);
+        rdLast = t;
+    }
+
     private int[] gpuDevelop(float[] m, float[] gmap, float[] lift, int lw4, int lh4, float lk, int cx, int cy,
                              int cw, int ch, boolean finish, float clarity, float sharpAmt, boolean use) {
         int[] ds = bayerOrder();
+        rdProf = new StringBuilder();
+        rdLast = now();
         gpu.beginDevelop(cw, ch);
+        rdLap("begin");
+        gpu.lightTint(lightTint);
         gpu.render(m, clipQ, gmap, lift, toneRatio, lw4, lh4, shading, shading != null ? shadeChannel(ds[1]) : 0, ccm,
                 minGain, lk, cx, cy, color);
+        rdLap("render (upload + gpu)");
+        gpu.noise(noise8, cx, cy);
+        rdLap("noise");
         gpu.chroma();
+        rdLap("chroma");
         if (finish) {
             if (clarity > 0) {
                 float rRel = Float.parseFloat(System.getProperty("clarityR", "24"));
                 float eps = Float.parseFloat(System.getProperty("clarityEps", "12"));
                 float clMax = Float.parseFloat(System.getProperty("clarityMax", "30"));
                 gpu.localContrast(clarity, Math.max(1, Math.round(rRel * Math.max(cw, ch) / 4000f / 4)), eps, clMax);
+                rdLap("local contrast");
             }
-            if (sharpAmt > 0) gpu.sharpen(sharpAmt);
+            if (sharpAmt > 0) {
+                gpu.sharpen(sharpAmt);
+                rdLap("sharpen");
+            }
         }
         if (!use) return new int[0];              // check: compared after the CPU (comparePixels)
         int[] out = new int[cw * ch];
         gpu.readPixels(out);
+        rdLap("read back");
         return out;
+    }
+
+    // BLACK POINT (V0.203 dev04, 2026-12-10; not in astro; each phone its own (stereo: TODO share), outdoor #29-35: darkest 0.1 % at 20-33 of 255 - no black):
+    // the luma level of the darkest BLACK_PCT % goes to BLACK_TO, by a toe that fades out towards white
+    // (v' = v - d (1 - v/255)^BLACK_POW: mid-tones nearly unchanged, white unchanged), all channels the same
+    static final double BLACK_PCT = Double.parseDouble(System.getProperty("blackPct", "0.1"));
+    static final double BLACK_TO = Double.parseDouble(System.getProperty("blackTo", "4"));
+    static final double BLACK_POW = Double.parseDouble(System.getProperty("blackPow", "4"));
+    static final double BLACK_MAX = Double.parseDouble(System.getProperty("blackMax", "60"));  // larger: leave
+
+    // #63 LIGHT RULE (user 2026-12-10, V0.203 dev07: HDR+ default; not with "night look" or astro; bench
+    // -DlightRule=false = the old night rule): see fuseGain. White point = Levels: the brightest LIGHT_PCT % of
+    // the brightest channel -> WHITE_TO when the collected light was enough (lightOk), the whole image scaled
+    static final boolean LIGHT_RULE = Boolean.parseBoolean(System.getProperty("lightRule", "true"));
+    static final double LIGHT_PCT = Double.parseDouble(System.getProperty("lightPct", "0.1"));
+    static final double LIGHT_WHITE = Double.parseDouble(System.getProperty("lightWhite", "0.95"));
+    static final int WHITE_TO = 250;
+    private boolean lightOk;
+    static final double MID_S = Double.parseDouble(System.getProperty("midS", "2.5"));   // see fuseGain; bench 0 = off
+    static final double MID_TO = Double.parseDouble(System.getProperty("midTo", "118"));
+    static final double MID_BAND = Double.parseDouble(System.getProperty("midBand", "1.5"));   // stops of blend
+    private float midT, midA = 1, midS = 1;           // mid anchor weight (0 = off), median output level, exponent
+
+    private static double log2d(double v) {
+        return Math.log(v) / Math.log(2);
+    }
+
+    /** Linear level that the output curve (sRGB + S-curve) puts at this 8-bit value. */
+    private static double linFor(double v8) {
+        double lo = 0, hi = 1;
+        for (int i = 0; i < 40; i++) {
+            double mid = (lo + hi) / 2;
+            double sv = mid <= 0.0031308 ? 12.92 * mid : 1.055 * Math.pow(mid, 1 / 2.4) - 0.055;
+            double c = (sv + CONTRAST * (sv * sv * (3 - 2 * sv) - sv)) * 255;
+            if (c < v8) lo = mid;
+            else hi = mid;
+        }
+        return Math.max(1e-6, (lo + hi) / 2);
+    }
+
+    boolean lightRule() {
+        return LIGHT_RULE && plusMode && brightness != BRIGHT_NIGHT && !astro;
+    }
+
+    /** 8-bit level of the brightest LIGHT_PCT % of the brightest channel. */
+    private static int whiteLevel(int[] px) {
+        long[] hist = new long[256];
+        for (int c : px) hist[Math.max((c >> 16) & 255, Math.max((c >> 8) & 255, c & 255))]++;
+        long lim = Math.round(px.length * LIGHT_PCT / 100), acc = 0;
+        int w = 255;
+        while (w > 0 && (acc += hist[w]) < lim) w--;
+        return w;
+    }
+
+    /**
+     * V0.203 dev07: white point (light rule) + black point in ONE 8-bit LUT, the levels shared in stereo (the
+     * master publishes black | white << 8 | lightOk << 16 after its develop, the cameras wait for it; dev05:
+     * black only). White: v * WHITE_TO / w when the light was enough and w < WHITE_TO; then the black toe.
+     */
+    private String levels(int[] px) {
+        boolean doBlack = BLACK_PCT > 0 && !astro;
+        boolean rule = lightRule();
+        if (!doBlack && !rule) return "";
+        // V0.210 dev14 (#68m): the luma + brightest-channel histograms in ONE parallel pass (integer counts: the same
+        // levels as blackLevel / whiteLevel / lumaLevel, which read the picture three times on one core)
+        long[][] hs = levelHists(px);
+        int ownB = pctFromBottom(hs[0], Math.round(px.length * BLACK_PCT / 100)),
+                ownW = pctFromTop(hs[1], Math.round(px.length * LIGHT_PCT / 100)),
+                ownM = pctFromBottom(hs[0], Math.round(px.length * 50.0 / 100));
+        int b = ownB, w = ownW, md = ownM;
+        boolean ok = lightOk;
+        String src = "";
+        if (toneLink != null && shared != null) {          // camera developing with the master's rendering
+            long tbw = now();
+            int m = toneLink.awaitBlack();
+            blackWaitMs += now() - tbw;
+            if (m >= 0) {
+                b = m & 255;
+                int mw = (m >> 8) & 255;
+                if (mw > 0) {
+                    w = mw;
+                    ok = (m >> 16 & 1) == 1;
+                }
+                int mm = (m >> 17) & 255;
+                if (mm > 0) md = mm;
+                src = String.format(java.util.Locale.US, " SHARED (own black %d white %d)", ownB, ownW);
+            } else {
+                src = " own (the master's not received)";
+            }
+        } else if (toneLink != null) {
+            toneLink.publishBlack(ownB | (rule ? ownW : 0) << 8 | (ok ? 1 : 0) << 16 | Math.max(1, ownM) << 17);
+            src = " published";
+        }
+        // mid anchor (weight midT): the white and black levels fade out, the median is trimmed to MID_TO instead
+        double keep = 1 - midT;
+        double f = rule && ok && w < WHITE_TO && w >= 16 ? 1 + keep * (WHITE_TO / (double) w - 1) : 1;
+        int b2 = (int) Math.round(b * f);                 // the dark level after the white stretch
+        boolean black = doBlack && keep > 0 && b2 > BLACK_TO && b2 <= BLACK_MAX;
+        double d = black ? keep * (b2 - BLACK_TO) / Math.pow(1 - b2 / 255.0, BLACK_POW) : 0;
+        double mc = 1;
+        if (midT > 0 && ownM >= 8) {
+            // each phone trims its OWN median (the anchor already puts every phone's median at the same level)
+            mc = Math.max(0.75, Math.min(1.5, Math.pow(MID_TO / (ownM * f), midT)));
+            if (!ok) mc = Math.min(mc, 1);                // light short: never brighter
+            mc = Math.min(mc, Math.max(1, 252.0 / Math.max(1, w * f)));   // the white part must not clip
+        }
+        int[] lut = new int[256];
+        for (int v = 0; v < 256; v++) {
+            double x = Math.min(255, v * f);
+            if (black) x = Math.max(0, x - d * Math.pow(1 - x / 255.0, BLACK_POW));
+            lut[v] = (int) Math.round(Math.min(255, x * mc));
+        }
+        if (f != 1 || black || mc != 1) {
+            IntStream.range(0, px.length).parallel().forEach(i -> {
+                int c = px[i];
+                px[i] = 0xFF000000 | lut[(c >> 16) & 255] << 16 | lut[(c >> 8) & 255] << 8 | lut[c & 255];
+            });
+        }
+        String ws = !rule ? "" : f != 1 ? String.format(java.util.Locale.US, ", white point %d -> %d (x%.2f)", w, WHITE_TO, f)
+                : String.format(java.util.Locale.US, ", white point %d: unchanged%s", w, ok ? "" : " (light short)");
+        String bs = !doBlack ? "" : black ? String.format(java.util.Locale.US, ", black point %d -> %.0f (mid-grey 128 -> %d)", b2, BLACK_TO, lut[128])
+                : String.format(java.util.Locale.US, ", black point %d: unchanged", b2);
+        String ms = midT <= 0 ? "" : String.format(java.util.Locale.US, ", mid anchor %.2f: median %d -> %d (x%.2f)",
+                midT, (int) Math.round(ownM * f), lut[Math.min(255, ownM)], mc);
+        return ws + bs + ms + src;
+    }
+
+    /** #68m: {luma histogram (as lumaLevel), brightest-channel histogram (as whiteLevel)}. */
+    static long[][] levelHists(int[] px) {
+        final int parts = Math.max(1, Math.min(64, px.length / 65536));
+        final long[][][] ph = new long[parts][2][256];
+        IntStream.range(0, parts).parallel().forEach(k -> {
+            long[] hl = ph[k][0], hw = ph[k][1];
+            int a = (int) ((long) px.length * k / parts), b = (int) ((long) px.length * (k + 1) / parts);
+            for (int i = a; i < b; i++) {
+                int c = px[i];
+                int y = (int) (0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255) + 0.5f);
+                hl[Math.min(255, y)]++;
+                hw[Math.max((c >> 16) & 255, Math.max((c >> 8) & 255, c & 255))]++;
+            }
+        });
+        long[][] h = new long[2][256];
+        for (long[][] p : ph) {
+            for (int v = 0; v < 256; v++) {
+                h[0][v] += p[0][v];
+                h[1][v] += p[1][v];
+            }
+        }
+        return h;
+    }
+
+    /** The level loop of lumaLevel / blackLevel on a histogram. */
+    static int pctFromBottom(long[] hist, long lim) {
+        long acc = 0;
+        int l0 = 0;
+        while (l0 < 255 && (acc += hist[l0]) < lim) l0++;
+        return l0;
+    }
+
+    /** The level loop of whiteLevel on a histogram. */
+    static int pctFromTop(long[] hist, long lim) {
+        long acc = 0;
+        int w = 255;
+        while (w > 0 && (acc += hist[w]) < lim) w--;
+        return w;
+    }
+
+    /** Luma level (8 bit) below which pct % of the pixels lie. */
+    private static int lumaLevel(int[] px, double pct) {
+        long[] hist = new long[256];
+        for (int c : px) {
+            int y = (int) (0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255) + 0.5f);
+            hist[Math.min(255, y)]++;
+        }
+        long lim = Math.round(px.length * pct / 100), acc = 0;
+        int l0 = 0;
+        while (l0 < 255 && (acc += hist[l0]) < lim) l0++;
+        return l0;
+    }
+
+    /** Luma level (8 bit) of the darkest BLACK_PCT % of the pixels. */
+    private static int blackLevel(int[] px) {
+        long[] hist = new long[256];
+        for (int c : px) {
+            int y = (int) (0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255) + 0.5f);
+            hist[Math.min(255, y)]++;
+        }
+        long lim = Math.round(px.length * BLACK_PCT / 100), acc = 0;
+        int l0 = 0;
+        while (l0 < 255 && (acc += hist[l0]) < lim) l0++;
+        return l0;
     }
 
     /** S-curve on an sRGB-encoded value -> 8 bit. */
@@ -1385,12 +2176,15 @@ final class MergeCore {
     static final double SHADOW_ABS = Double.parseDouble(System.getProperty("shadowAbs", "5.0"));
 
     /** Gain map (linear factor, quarter of the half-res grid) for the shadow lift, or null. */
-    private float[] shadowLift(float[] lum, float[] gmap, float[] wsum, float lk) {
+    private float shMedOwn = Float.NaN;               // dev05: the master's own shadow level (published)
+
+    /** Log2 brightness of 4x4 blocks of the half-res image after fusion + brightness curve (shadow lift input). */
+    private float[] blockLevels(float[] lum, float[] gmap, float lk) {
         final int w4 = (W2 + 3) / 4, h4 = (H2 + 3) / 4;
-        float[] v = new float[w4 * h4], raw = new float[w4 * h4], ws = new float[w4 * h4];
-        for (int y = 0; y < h4; y++) {
+        float[] v = new float[w4 * h4];
+        IntStream.range(0, h4).parallel().forEach(y -> {           // #68c: block rows on all cores
             for (int x = 0; x < w4; x++) {
-                double s = 0, sr = 0, sw = 0;
+                double s = 0;
                 int n = 0;
                 for (int yy = y * 4; yy < Math.min(H2, y * 4 + 4); yy++) {
                     for (int xx = x * 4; xx < Math.min(W2, x * 4 + 4); xx++) {
@@ -1398,20 +2192,43 @@ final class MergeCore {
                         double l = lum[i] * gmap[i];
                         l *= Math.pow(2, lk * (1 - Math.sqrt(Math.min(1, Math.max(0, l)))));
                         s += l;
+                        n++;
+                    }
+                }
+                v[y * w4 + x] = (float) (Math.log(Math.max(s / n, 1e-7)) / Math.log(2));
+            }
+        });
+        return v;
+    }
+
+    private static float median(float[] v) {
+        float[] sv = v.clone();
+        Arrays.sort(sv);
+        return sv[sv.length / 2];
+    }
+
+    private float[] shadowLift(float[] lum, float[] gmap, float[] wsum, float lk, float medIn) {
+        final int w4 = (W2 + 3) / 4, h4 = (H2 + 3) / 4;
+        float[] v = blockLevels(lum, gmap, lk), raw = new float[w4 * h4], ws = new float[w4 * h4];
+        IntStream.range(0, h4).parallel().forEach(y -> {           // #68c
+            for (int x = 0; x < w4; x++) {
+                double sr = 0, sw = 0;
+                int n = 0;
+                for (int yy = y * 4; yy < Math.min(H2, y * 4 + 4); yy++) {
+                    for (int xx = x * 4; xx < Math.min(W2, x * 4 + 4); xx++) {
+                        int i = yy * W2 + xx;
                         sr += lum[i];
                         sw += wsum != null ? wsum[i] : 1;
                         n++;
                     }
                 }
                 int k = y * w4 + x;
-                v[k] = (float) (Math.log(Math.max(s / n, 1e-7)) / Math.log(2));
                 raw[k] = (float) (sr / n);
                 ws[k] = (float) (sw / n);
             }
-        }
-        float[] sv = v.clone();
-        Arrays.sort(sv);
-        float med = sv[sv.length / 2];
+        });
+        // V0.203 dev05: stereo - the master's level (the same areas lifted on all phones)
+        float med = Float.isNaN(medIn) ? median(v) : medIn;
         // edge-aware local level: self-guided filter in log2, radius 8 (= 64 px), eps (0.7 EV)^2
         int r = 8;
         float eps = 0.49f;
@@ -1462,16 +2279,664 @@ final class MergeCore {
         return gain;
     }
 
+    /**
+     * #63 MID ANCHOR (user 2026-12-10, V0.203 dev07; HDR+ with the light rule only): a LOW-RANGE scene (fog, flat
+     * light) keeps its own contrast x MID_S (in stops) with its median luminance at mid-grey MID_TO, instead of
+     * white pinned to 250 (washed out). Weight t: 1 up to full/MID_S stops of scene range, 0 from MID_BAND stops
+     * more (normal scenes: dev07 fusion + levels unchanged); in between the gains are mixed in log. Light short:
+     * the anchor gets at most the light rule's gain at the brightest part. Stereo: t, a, s shared in the Tone.
+     */
     float[] fuseGain(float[] lum, int w, int h) {
+        float[] gF = fuseGainFusion(lum, w, h);
+        dvLap("fusion");
+        if (NIGHT_CLAMP && (lightRule() || astro) && refNoiseS > 0) nightClamp(gF, lum, w, h);
+        dvLap("clamp");
+        crushSnr = null;                              // dev05: 16 MB, not kept
+        if (shared != null && shared.early) {         // V0.203 dev17: own fusion done - now the master's brightness
+            long tw = now();
+            Tone full = toneLink.await();
+            tWaitLate = now() - tw;
+            dvLap("wait master (late)");
+            if (full != null) shared = full;
+            else {
+                shared = null;                        // not received: this phone's own brightness
+                lateMissing = true;
+            }
+        }
+        midT = 0;
+        double t, a, se;
+        if (shared == null && (MID_S <= 0 || !lightRule())) return gF;
+        if (shared != null && shared.midT <= 0) return gF;
         int ns = (lum.length + 6) / 7;
         float[] s = new float[ns];
         for (int i = 0, j = 0; j < ns; i += 7, j++) s[j] = lum[i];
         Arrays.sort(s);
+        float med = Math.max(1e-6f, s[ns / 2]);
+        if (shared != null) {
+            // the master's median LEVEL is shared (not its gain): each phone puts its own median there - a power
+            // curve would multiply a small light difference between the phones by MID_S
+            t = shared.midT;
+            se = shared.midS;
+            a = shared.midA / Math.pow(med, se);
+        } else {
+            float lo = Math.max(1e-5f, s[(int) (ns * LIGHT_PCT / 100)]);
+            float hiS = Math.max(lo * 1.01f, s[Math.min(ns - 1, (int) (ns * (1 - LIGHT_PCT / 100)))]);
+            double l4 = linFor(BLACK_TO), l250 = linFor(WHITE_TO), lMid = linFor(MID_TO);
+            double full = log2d(l250 / l4), scene = log2d(hiS / lo), from = full / MID_S;
+            t = scene <= from ? 1 : scene >= from + MID_BAND ? 0 : 1 - (scene - from) / MID_BAND;
+            t = t * t * (3 - 2 * t);
+            if (t <= 0) {
+                fuseDarkLog += String.format(java.util.Locale.US, ", mid anchor off (scene %.1f stops)", scene);
+                return gF;
+            }
+            se = Math.min(MID_S, full / scene);            // the anchored range never exceeds the output's
+            joinToneRatio();                               // V0.210 dev13 (#68l)
+            if (toneRatio != null && toneRatio.length == lum.length) {
+                // lum is the brightest channel: the median LUMINANCE goes to MID_TO -> the target x the typical ratio
+                float[] tr = new float[ns];
+                for (int i = 0, j = 0; j < ns; i += 7, j++) tr[j] = toneRatio[i];
+                Arrays.sort(tr);
+                lMid *= Math.max(1, tr[ns / 2]);
+            }
+            double top = log2d(lMid) + se * log2d(hiS / med), bot = log2d(lMid) - se * log2d(med / lo);
+            double sh = top > log2d(l250) ? log2d(l250) - top : bot < log2d(l4) ? log2d(l4) - bot : 0;
+            a = lMid * Math.pow(2, sh) / Math.pow(med, se);
+            double gHi = a * Math.pow(hiS, se - 1), cap = !lightOk ? fuseG0 : Double.MAX_VALUE;
+            String capNote = "";
+            if (gHi > cap) {                               // light short: not brighter than the collected light
+                a *= cap / gHi;
+                capNote = String.format(java.util.Locale.US, ", light short: %.1f stops darker", log2d(gHi / cap));
+            }
+            fuseDarkLog += String.format(java.util.Locale.US, ", MID ANCHOR weight %.2f: scene %.1f stops x%.2f, median -> %.0f%s%s",
+                    t, scene, se, MID_TO, sh != 0 ? String.format(java.util.Locale.US, " (shifted %.2f stops)", sh) : "", capNote);
+        }
+        if (t <= 0) return gF;
+        midT = (float) t;
+        midA = (float) (a * Math.pow(med, se));           // the median's output level (shared)
+        midS = (float) se;
+        final float tf = (float) t, ex = (float) (se - 1), la = (float) Math.log(a), eps = 2f / (white - black[0]);
+        IntStream.range(0, gF.length).parallel().forEach(i -> {
+            float ga = la + ex * (float) Math.log(Math.max(lum[i], eps));
+            gF[i] = (float) Math.exp(tf * ga + (1 - tf) * Math.log(Math.max(gF[i], 1e-6f)));
+        });
+        return gF;
+    }
+
+    // #63 NIGHT NOISE step 1 (docs/Plan_night_noise.md, user 2026-12-12: "as dark as Google"): the fusion's shadow
+    // lift is limited by (1) the scene light - the Google-fitted median rule (BRIGHT_A/DR/DARK) for HDR+, and by
+    // (2) the noise - the lifted noise at the median stays below NIGHT_NOISE_VIS 8-bit levels (HDR+ and astro).
+    // Bench -DnightLift=false = old (dev13).
+    static final boolean NIGHT_LIFT = Boolean.parseBoolean(System.getProperty("nightLift", "false"));
+    static final double NIGHT_NOISE_VIS = Double.parseDouble(System.getProperty("nightNoise", "4"));
+    static final boolean NIGHT_DARK = Boolean.parseBoolean(System.getProperty("nightDark", "false"));   // also darken mid-tones (k < 1)
+    static final double NIGHT_TGT_K = Double.parseDouble(System.getProperty("nightK", "1"));
+    String nightLog = "";
+    double nightTarget = Double.NaN;          // median target (linear) of the scene-light rule, NaN = not used
+
+    boolean nightLiftOn() {
+        return NIGHT_LIFT && shared == null && (lightRule() || astro);
+    }
+
+    /** Median target (linear, EV below white) of the Google-fitted rule (same formula as the night look). */
+    double sceneMedianTarget(double med, double hi) {
+        double dr = Math.max(0, Math.log(hi / med) / Math.log(2));
+        double lv = Math.log(med * sceneScale) / Math.log(2);
+        double ev = BRIGHT_A + BRIGHT_DR * Math.min(dr, DR_MAX) + BRIGHT_DARK * Math.max(0, BRIGHT_LV - lv);
+        return Math.pow(2, -ev) * NIGHT_TGT_K;
+    }
+
+    private double nightLift(double boost, float[] s, int ns, float med, float hi, float g0v, int nLum) {
+        double b0 = boost, bLight = Double.POSITIVE_INFINITY, bNoise = Double.POSITIVE_INFINITY;
+        nightTarget = Double.NaN;
+        if (lightRule()) {                       // astro keeps its own fixed brightness (ASTRO_EV)
+            nightTarget = sceneMedianTarget(med, hi);
+            bLight = nightTarget / (med * g0v);
+        }
+        if (refNoiseS > 0 && NIGHT_NOISE_VIS > 0) {
+            double nEff = 1;
+            if (devWsum != null && devWsum.length == nLum) {
+                float[] ws = new float[ns];
+                for (int i = 0, j = 0; j < ns; i += 7, j++) ws[j] = devWsum[i];
+                Arrays.sort(ws);
+                nEff = Math.max(1, ws[ns / 2]);
+            }
+            double sig = Math.sqrt(Math.max(0, refNoiseS * med + refNoiseO) / nEff);
+            // 8-bit noise at the median after the lift x: 255 * sRGB slope(y) * sig * g0 * x, y = med * g0 * x
+            double lo = 1, hiB = Math.max(1, b0);
+            if (vis8(med * g0v, sig * g0v) > NIGHT_NOISE_VIS) bNoise = 1;
+            else if (vis8(med * g0v * hiB, sig * g0v * hiB) <= NIGHT_NOISE_VIS) bNoise = hiB;
+            else {
+                for (int it = 0; it < 40; it++) {
+                    double mid = Math.sqrt(lo * hiB);
+                    if (vis8(med * g0v * mid, sig * g0v * mid) <= NIGHT_NOISE_VIS) lo = mid;
+                    else hiB = mid;
+                }
+                bNoise = lo;
+            }
+        }
+        double b = Math.max(1, Math.min(b0, Math.min(bLight, bNoise)));
+        nightLog = String.format(java.util.Locale.US, ", NIGHT LIFT x%.1f (was x%.1f; light x%.1f, noise x%.1f)",
+                b, b0, Math.min(bLight, 1e4), Math.min(bNoise, 1e4));
+        return b;
+    }
+
+    // #63 night step 1b: the gain of each area is limited by its OWN noise (camera noise model / merge weight there):
+    // noisy dark shadows stay dark, clean brighter parts are still lifted. Smoothed luminance, so that the noise
+    // itself does not modulate the gain. Bench -DnightClamp=false = off.
+    static final boolean NIGHT_CLAMP = Boolean.parseBoolean(System.getProperty("nightClamp", "true"));
+    static final float NIGHT_CLAMP_SIGMA = Float.parseFloat(System.getProperty("nightClampSigma", "2"));   // half-res px
+    // the limit map is spread by a local MINIMUM (radius in half-res px) before it is smoothed: a dark wall next to a
+    // lit window keeps its own (low) limit - a plain blur gave it the window's high limit = a bright glow (2026-12-12)
+    static final int NIGHT_CLAMP_R = Integer.getInteger("nightClampR", 6);
+    String clampLog = "";
+
+    private void nightClamp(float[] g, float[] lum, int w, int h) {
+        float[] gg = null;
+        if (fz != null && w == W2 && h == H2) {
+            long t = now();
+            try {
+                gg = fzCheck ? g.clone() : g;
+                long[] cnt = nightClampGpu(gg);
+                fzMs += now() - t;
+                clampNote(cnt, g.length, crushSnr != null);
+                if (!fzCheck) return;
+            } catch (Throwable e) {
+                gg = null;
+                fuseGpuFail("clamp", e);
+            }
+        }
+        nightClampCpu(g, lum, w, h);
+        if (gg != null) fzCmp("clamp", gg, g, 1e-3f);
+    }
+
+    private void clampNote(long[] cnt, int n, boolean crush) {
+        clampLog = String.format(java.util.Locale.US, ", NOISE CLAMP %.0f%% of the picture (noise %.1f levels)",
+                100.0 * cnt[0] / n, NIGHT_NOISE_VIS);
+        if (crush) clampLog += String.format(java.util.Locale.US, ", CRUSH %.0f%% (SNR %.1f..%.1f)",
+                100.0 * cnt[1] / n, CRUSH_LO, CRUSH_HI);
+    }
+
+    /** nightClamp on the GPU (the default variant: edge-aware limit, SNR of the brightest channel); g in place. */
+    private long[] nightClampGpu(float[] g) {
+        int ls = fz.plane(W2, H2);
+        fz.gauss(fzL, ls, NIGHT_CLAMP_SIGMA);
+        int ws = -1;
+        if (fzWs >= 0) {
+            ws = fz.plane(W2, H2);
+            fz.gauss(fzWs, ws, NIGHT_CLAMP_SIGMA);
+        }
+        int lim = fz.plane(W2, H2);
+        fz.lim0(ls, ws, lim, (float) refNoiseS, (float) refNoiseO, (float) fuseG0, (float) NIGHT_NOISE_VIS);
+        if (ws >= 0) fz.free(ws);
+        int fl = fz.plane(W2, H2);
+        fz.guidedLog(ls, lim, 1e-7f, fl, NIGHT_CLAMP_R, NCE_EPS);
+        fz.free(lim);
+        int cf = -1;
+        if (crushSnr != null && crushSnr.length == W2 * H2) {
+            if (fzSnr < 0 || fzCheck) {
+                if (fzSnr < 0) fzSnr = fz.plane(W2, H2);
+                fz.put(fzSnr, crushSnr);
+            }
+            cf = fz.plane(W2, H2);
+            fz.guidedLog(ls, fzSnr, 0.01f, cf, CRUSH_R, NCE_EPS);
+        }
+        if (fzSnr >= 0) {
+            fz.free(fzSnr);
+            fzSnr = -1;
+        }
+        fz.free(ls);
+        if (fzG < 0 || fzCheck) {
+            if (fzG < 0) fzG = fz.plane(W2, H2);
+            fz.put(fzG, g);
+        }
+        long[] cnt = fz.clamp(fzG, fl, cf, (float) fuseG0, CRUSH_LO, CRUSH_HI);
+        fz.free(fl);
+        if (cf >= 0) fz.free(cf);
+        fz.get(fzG, g);
+        return cnt;
+    }
+
+    private void nightClampCpu(float[] g, float[] lum, int w, int h) {
+        final float[] ls = gauss(lum, w, h, NIGHT_CLAMP_SIGMA);
+        final float[] ws = devWsum != null && devWsum.length == lum.length ? gauss(devWsum, w, h, NIGHT_CLAMP_SIGMA) : null;
+        final double C = 255 * 1.055 / 2.4, V = NIGHT_NOISE_VIS, e = 1 / 2.4;   // vis = C (l g)^(e-1) sig g
+        final double rS = refNoiseS, rO = refNoiseO;
+        final float g0 = (float) fuseG0;
+        final float[] lim0 = new float[w * h];
+        final float[] snr = crushSnr != null && crushSnr.length == w * h ? crushSnr
+                : CRUSH_HI > 0 && !CRUSH_CH && !astro ? new float[w * h] : null;
+        final boolean lumSnr = snr != null && snr != crushSnr;
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                int i = y * w + x;
+                double l = Math.max(1e-6, ls[i]);
+                double sig = Math.sqrt(Math.max(1e-12, rS * l + rO) / Math.max(1, ws != null ? ws[i] : 1));
+                if (lumSnr) snr[i] = (float) (Math.max(0, ls[i]) / sig);
+                // C l^(e-1) sig g^e <= V  ->  g <= (V / (C l^(e-1) sig))^(1/e)
+                lim0[i] = (float) Math.max(g0, Math.min(1e6, Math.pow(V / (C * Math.pow(l, e - 1) * sig), 1 / e)));
+            }
+        });
+        final float[] fl = NIGHT_CLAMP_EDGE ? guidedLog(ls, lim0, w, h, NIGHT_CLAMP_R, NCE_EPS)
+                : NIGHT_CLAMP_R > 0 ? gauss(minFilter(lim0, w, h, NIGHT_CLAMP_R), w, h, NIGHT_CLAMP_R / 2f) : lim0;
+        // L2 bench (user 2026-12-13: "noisy areas should be crushed toward black"): the gain x a factor that goes
+        // from 1 at SNR >= CRUSH_HI to 0 at SNR <= CRUSH_LO (smoothstep; SNR = smoothed signal / its noise after the
+        // merge), the factor edge-aware smoothed like the limit map. V0.208 dev05: on (2..5, HDR+); bench -DcrushHi=0 = off.
+        if (snr != null && System.getProperty("crushDump") != null) {    // bench: the SNR map, float32 LE, w x h
+            try (java.io.DataOutputStream os = new java.io.DataOutputStream(new java.io.BufferedOutputStream(
+                    new java.io.FileOutputStream(System.getProperty("crushDump"))))) {
+                java.nio.ByteBuffer bb = java.nio.ByteBuffer.allocate(4 * snr.length).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                bb.asFloatBuffer().put(snr);
+                os.write(bb.array());
+            } catch (java.io.IOException ignored) {
+            }
+        }
+        // dev05b: CRUSH_SNR_SMOOTH = the SNR is smoothed (edge-aware, log) BEFORE the map: dev05 smoothed the factor in
+        // log units (down to 1e-4) - half-crushed windows averaged to black: ragged black bites into kept walls (#155)
+        final float[] cf = snr == null ? null : CRUSH_SNR_SMOOTH
+                ? crushMap(guidedLog(ls, posOf(snr), w, h, CRUSH_R, NCE_EPS))
+                : NIGHT_CLAMP_EDGE ? guidedLog(ls, crushMap(snr), w, h, NIGHT_CLAMP_R, NCE_EPS) : crushMap(snr);
+        final long[] cnt = new long[2];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            long c = 0, cc = 0;
+            for (int x = 0; x < w; x++) {
+                int i = y * w + x;
+                float gm = Math.max(g0, fl[i]);
+                if (g[i] > gm) {
+                    g[i] = gm;
+                    c++;
+                }
+                if (cf != null) {
+                    float f = Math.min(1f, cf[i]);
+                    if (f < 0.99f) cc++;
+                    g[i] *= f;
+                }
+            }
+            synchronized (cnt) {
+                cnt[0] += c;
+                cnt[1] += cc;
+            }
+        });
+        clampLog = String.format(java.util.Locale.US, ", NOISE CLAMP %.0f%% of the picture (noise %.1f levels)",
+                100.0 * cnt[0] / g.length, V);
+        if (cf != null) clampLog += String.format(java.util.Locale.US, ", CRUSH %.0f%% (SNR %.1f..%.1f)",
+                100.0 * cnt[1] / g.length, CRUSH_LO, CRUSH_HI);
+    }
+
+    static final float CRUSH_LO = Float.parseFloat(System.getProperty("crushLo", "2"));     // dev05: approved 2..5
+    static final float CRUSH_HI = Float.parseFloat(System.getProperty("crushHi", "5"));     // bench -DcrushHi=0 = off
+    static final boolean CRUSH_CH = !Boolean.getBoolean("crushLum");      // SNR of the brightest OUTPUT channel
+    static final float CRUSH_SIGMA = Float.parseFloat(System.getProperty("crushSigma", "10"));   // dev05b: 10 (dev05 2: ragged edges, #155)
+    private float[] crushSnr;
+    static final boolean CRUSH_SNR_SMOOTH = !Boolean.getBoolean("crushFactorSmooth");
+    static final int CRUSH_R = Integer.getInteger("crushR", 20);    // dev05b: 20 (edge-aware smoothing of the SNR)
+
+    private static float[] posOf(float[] a) {
+        float[] o = new float[a.length];
+        for (int i = 0; i < a.length; i++) o[i] = Math.max(0.01f, a[i]);
+        return o;
+    }
+
+    /**
+     * SNR per half-res pixel of its brightest output channel (camera RGB -> CCM): the raw noise model (reference
+     * units, / merge weight) through the white balance x lens shading gains and the CCM. A wall lit by blue LEDs
+     * has little green / red: its luminance looked clean, but its blue channel (WB x CCM ~5x) is very noisy.
+     */
+    // ------------------------------------------------------------------ V0.210 dev02 (#68): fusion maps on the GPU
+    // On: channelSnr / the fusion pyramid / nightClamp / noiseMap run their per-pixel work in FusionGpu planes (the
+    // luminance + weight sum uploaded once, the gain kept on the GPU between the steps). Check (GPU mode 2): both run
+    // on the same input, the CPU's result is used, the largest difference per step goes to the info line. Any GPU
+    // error: that step and the rest on the CPU. Bench: -DgpuFuse=false = CPU only; -DfuseSim=true = FusionSim (the
+    // kernels in Java), -DfuseCheck=true = compare with the CPU.
+    static final boolean GPU_FUSE = Boolean.parseBoolean(System.getProperty("gpuFuse", "true"));
+    static volatile java.util.function.Supplier<FusionGpu> fuseSim;     // bench only
+    private FusionGpu fz;
+    private boolean fzCheck;
+    private int fzL = -1, fzWs = -1, fzSnr = -1, fzG = -1;
+    private long fzMs;
+    private String fzNote = "";
+
+    // V0.210 dev06 (#68d): develop step times (ms, each since the previous mark) + #68i the early rendering's times
+    private StringBuilder dvProf;
+    private long dvLast, dvT0;
+    private String earlyNote = "";
+
+    private void dvLap(String what) {
+        if (dvProf == null) return;
+        long t = now();
+        dvProf.append(dvProf.length() == 0 ? "" : ", ").append(what).append(' ').append(t - dvLast);
+        dvLast = t;
+    }
+
+    private boolean earlySentPending;
+
+    /** V0.210 dev07 (#68i-b): a master-clock time in s (last 1000 s), "?" = unknown. */
+    private static String mt(long ns) {
+        return ns == Long.MIN_VALUE ? "?" : String.format(java.util.Locale.US, "%.3f", (ns % 1_000_000_000_000L) / 1e9);
+    }
+
+    private static String wall() {
+        return new java.text.SimpleDateFormat("HH:mm:ss.SSS", java.util.Locale.US).format(new java.util.Date());
+    }
+
+    private void fuseGpuStart(float[] lum, float[] wsum) {
+        fz = null;
+        fzNote = "";
+        fzMs = 0;
+        fzL = fzWs = fzSnr = fzG = -1;
+        // only the default variants are ported (bench switches of the old variants: CPU)
+        if (!GPU_FUSE || GAIN_SMOOTH > 0 || !NIGHT_CLAMP_EDGE || !CRUSH_SNR_SMOOTH || !CRUSH_CH
+                || System.getProperty("crushDump") != null) return;
+        long t = now();
+        try {
+            if (gpu != null && gpuMode != 0) {
+                gpu.makeCurrent();
+                fz = gpu.fusion();
+                fzCheck = gpuMode == 2;
+            } else if (fuseSim != null) {
+                fz = fuseSim.get();
+                fzCheck = Boolean.getBoolean("fuseCheck");
+            } else {
+                return;
+            }
+            fzL = fz.plane(W2, H2);
+            fz.put(fzL, lum);
+            if (wsum != null && wsum.length == lum.length) {
+                fzWs = fz.plane(W2, H2);
+                fz.put(fzWs, wsum);
+            }
+        } catch (Throwable e) {
+            fuseGpuFail("start", e);
+        }
+        fzMs += now() - t;
+    }
+
+    private void fuseGpuFail(String where, Throwable e) {
+        fzNote += ", GPU FUSION FAILED at " + where + " (" + e + "): cpu";
+        try {
+            if (fz != null) fz.close();
+        } catch (Throwable ignored) {
+        }
+        fz = null;
+    }
+
+    private void fuseGpuEnd() {
+        if (fz != null) {
+            long t = now();
+            try {
+                fz.close();
+            } catch (Throwable e) {
+                fzNote += ", gpu fusion close: " + e;
+            }
+            fz = null;
+            fzMs += now() - t;
+            fuseLog += String.format(java.util.Locale.US, ", GPU FUSION %d ms%s", fzMs, fzCheck ? " (check: cpu used)" : "")
+                    + fzNote;
+        } else {
+            fuseLog += fzNote;
+        }
+        fzNote = "";
+    }
+
+    /** Check mode: the largest difference GPU - CPU, relative to max(|cpu|, floor). */
+    private void fzCmp(String what, float[] g, float[] c, float floor) {
+        double mx = 0, sum = 0;
+        int at = 0;
+        for (int i = 0; i < c.length; i++) {
+            double d = Math.abs(g[i] - c[i]) / Math.max(Math.abs(c[i]), floor);
+            if (!(d <= mx)) {                         // NaN counts as the largest
+                mx = Double.isNaN(d) ? Double.POSITIVE_INFINITY : d;
+                at = i;
+            }
+            sum += Double.isNaN(d) ? 0 : d;
+        }
+        fzNote += String.format(java.util.Locale.US, ", %s max %.2g mean %.1g (at %d: gpu %.4g cpu %.4g)",
+                what, mx, sum / c.length, at, g[at], c[at]);
+    }
+
+    private float[] shadeFlat() {
+        if (shading == null || shading.length < 2) return null;
+        int rl = shading[0].length;
+        float[] sh = new float[shading.length * rl];
+        for (int r = 0; r < shading.length; r++) System.arraycopy(shading[r], 0, sh, r * rl, rl);
+        return sh;
+    }
+
+    private float[] channelSnr(float[] m, float[] ws, int fr, int fb, int fg1, int fg2) {
+        if (fz != null && fzWs >= 0) {
+            long t = now();
+            try {
+                float[] g = channelSnrGpu(m, fr, fb, fg1, fg2);
+                fzMs += now() - t;
+                if (!fzCheck) return g;
+                float[] c = channelSnrCpu(m, ws, fr, fb, fg1, fg2);
+                fzCmp("snr", g, c, 0.5f);
+                return c;
+            } catch (Throwable e) {
+                fuseGpuFail("snr", e);
+            }
+        }
+        return channelSnrCpu(m, ws, fr, fb, fg1, fg2);
+    }
+
+    private float[] channelSnrGpu(float[] m, int fr, int fb, int fg1, int fg2) {
+        final int n = W2 * H2;
+        final float[] pr = new float[n], pg = new float[n], pb = new float[n];
+        IntStream.range(0, H2).parallel().forEach(qy -> {
+            for (int qx = 0; qx < W2; qx++) {
+                int o = 2 * qy * W + 2 * qx, i = qy * W2 + qx;
+                pr[i] = m[o + (fr / 2) * W + fr % 2];
+                pb[i] = m[o + (fb / 2) * W + fb % 2];
+                pg[i] = (m[o + (fg1 / 2) * W + fg1 % 2] + m[o + (fg2 / 2) * W + fg2 % 2]) / 2;
+            }
+        });
+        int t = fz.plane(W2, H2), sr = fz.plane(W2, H2), sg = fz.plane(W2, H2), sb = fz.plane(W2, H2), sw = fz.plane(W2, H2);
+        fz.put(t, pr);
+        fz.gauss(t, sr, CRUSH_SIGMA);
+        fz.put(t, pg);
+        fz.gauss(t, sg, CRUSH_SIGMA);
+        fz.put(t, pb);
+        fz.gauss(t, sb, CRUSH_SIGMA);
+        fz.gauss(fzWs, sw, CRUSH_SIGMA);
+        fz.free(t);
+        int[] pos = {fr, fg1, fb};
+        float[] sh = shadeFlat();
+        float[] k = new float[3];
+        int[] shCh = new int[3], xo = new int[3];
+        for (int c = 0; c < 3; c++) {
+            k[c] = gain[pos[c]];
+            shCh[c] = shadeChannel(pos[c]);
+            xo[c] = pos[c] % 2;
+        }
+        if (fzSnr < 0) fzSnr = fz.plane(W2, H2);
+        fz.snr(sr, sg, sb, sw, fzSnr, k, shCh, xo, sh, sh != null ? shading.length : 0, sh != null ? shading[0].length : 4,
+                W, H, (float) refNoiseS, (float) refNoiseO, ccm);
+        fz.free(sr);
+        fz.free(sg);
+        fz.free(sb);
+        fz.free(sw);
+        float[] out = new float[n];
+        fz.get(fzSnr, out);
+        return out;
+    }
+
+    private float[] channelSnrCpu(float[] m, float[] ws, int fr, int fb, int fg1, int fg2) {
+        final int n = W2 * H2;
+        final float[] pr = new float[n], pg = new float[n], pb = new float[n];
+        IntStream.range(0, H2).parallel().forEach(qy -> {
+            for (int qx = 0; qx < W2; qx++) {
+                int o = 2 * qy * W + 2 * qx, i = qy * W2 + qx;
+                pr[i] = m[o + (fr / 2) * W + fr % 2];
+                pb[i] = m[o + (fb / 2) * W + fb % 2];
+                pg[i] = (m[o + (fg1 / 2) * W + fg1 % 2] + m[o + (fg2 / 2) * W + fg2 % 2]) / 2;
+            }
+        });
+        final float[] sr = gauss(pr, W2, H2, CRUSH_SIGMA), sg = gauss(pg, W2, H2, CRUSH_SIGMA),
+                sb = gauss(pb, W2, H2, CRUSH_SIGMA), sw = gauss(ws, W2, H2, CRUSH_SIGMA);
+        final double rS = refNoiseS, rO = refNoiseO;
+        final float[] out = new float[n];
+        IntStream.range(0, H2).parallel().forEach(qy -> {
+            float[] shr = shadingAt(shading, 2 * qy);
+            double[] mc = new double[3], vc = new double[3];
+            for (int qx = 0; qx < W2; qx++) {
+                int i = qy * W2 + qx, x = 2 * qx;
+                double w = Math.max(1, sw[i]);
+                mc[0] = Math.max(0, sr[i]);
+                mc[1] = Math.max(0, sg[i]);
+                mc[2] = Math.max(0, sb[i]);
+                int[] pos = {fr, fg1, fb};
+                for (int c = 0; c < 3; c++) {
+                    double k = gain[pos[c]] * (shr != null ? shadeGain(shr, pos[c], x + pos[c] % 2) : 1);
+                    // m = k x (raw fraction): var(m) = k^2 (rS raw + rO) = k rS m + k^2 rO; green = mean of two
+                    vc[c] = (k * rS * mc[c] + k * k * rO) / w / (c == 1 ? 2 : 1);
+                }
+                double best = -1, snr = 0;
+                for (int ch = 0; ch < 3; ch++) {
+                    double o = ccm[3 * ch] * mc[0] + ccm[3 * ch + 1] * mc[1] + ccm[3 * ch + 2] * mc[2];
+                    double v = ccm[3 * ch] * ccm[3 * ch] * vc[0] + ccm[3 * ch + 1] * ccm[3 * ch + 1] * vc[1]
+                            + ccm[3 * ch + 2] * ccm[3 * ch + 2] * vc[2];
+                    if (o > best) {
+                        best = o;
+                        snr = Math.max(0, o) / Math.sqrt(Math.max(1e-20, v));
+                    }
+                }
+                out[i] = (float) snr;
+            }
+        });
+        return out;
+    }
+
+    /** SNR -> crush factor (smoothstep CRUSH_LO..CRUSH_HI), at least 1e-4 (log domain of guidedLog). */
+    private static float[] crushMap(float[] snr) {
+        float[] f = new float[snr.length];
+        for (int i = 0; i < f.length; i++) {
+            float t = Math.max(0f, Math.min(1f, (snr[i] - CRUSH_LO) / (CRUSH_HI - CRUSH_LO)));
+            f[i] = Math.max(1e-4f, t * t * (3 - 2 * t));
+        }
+        return f;
+    }
+
+    // #123 (user 2026-12-13): the min + blur spread put dark soft bands around windows / wall edges in lifted shadows
+    // (looked like blur). EDGE-AWARE limit map: guided filter of log(limit), guided by log(luminance) - a window and
+    // the wall keep their own limits, no band, no glow. Default on (V0.207 dev02); bench -DnightClampEdge=false = old, -DnceEps (log units squared).
+    static final boolean NIGHT_CLAMP_EDGE = Boolean.parseBoolean(System.getProperty("nightClampEdge", "true"));   // V0.207 dev02 default
+    static final float NCE_EPS = Float.parseFloat(System.getProperty("nceEps", "0.04"));
+
+    /** Guided filter in the log domain: smooth log(p) where log(guide) is flat, follow it across edges. */
+    private static float[] guidedLog(float[] guide, float[] p, int w, int h, int r, float eps) {
+        int n = w * h;
+        float[] I = new float[n], P = new float[n], II = new float[n], IP = new float[n];
+        IntStream.range(0, n).parallel().forEach(i -> {
+            float a = (float) Math.log(Math.max(1e-7f, guide[i])), b = (float) Math.log(Math.max(1e-7f, p[i]));
+            I[i] = a;
+            P[i] = b;
+            II[i] = a * a;
+            IP[i] = a * b;
+        });
+        float[] mI = boxMean(I, w, h, r), mP = boxMean(P, w, h, r), mII = boxMean(II, w, h, r), mIP = boxMean(IP, w, h, r);
+        float[] A = new float[n], B = new float[n];
+        IntStream.range(0, n).parallel().forEach(i -> {
+            float v = mII[i] - mI[i] * mI[i], c = mIP[i] - mI[i] * mP[i];
+            A[i] = c / (v + eps);
+            B[i] = mP[i] - A[i] * mI[i];
+        });
+        float[] mA = boxMean(A, w, h, r), mB = boxMean(B, w, h, r);
+        float[] out = new float[n];
+        IntStream.range(0, n).parallel().forEach(i -> out[i] = (float) Math.exp(mA[i] * I[i] + mB[i]));
+        return out;
+    }
+
+    /** Mean over a (2r+1)^2 square (separable running sums, borders: the part inside). */
+    private static float[] boxMean(float[] a, int w, int h, int r) {
+        float[] t = new float[w * h], o = new float[w * h];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            double s = 0;
+            int row = y * w;
+            for (int x = 0; x <= Math.min(w - 1, r); x++) s += a[row + x];
+            for (int x = 0; x < w; x++) {
+                int lo = Math.max(0, x - r), hi = Math.min(w - 1, x + r);
+                t[row + x] = (float) (s / (hi - lo + 1));
+                if (x + r + 1 < w) s += a[row + x + r + 1];
+                if (x - r >= 0) s -= a[row + x - r];
+            }
+        });
+        IntStream.range(0, (w + STRIP - 1) / STRIP).parallel().forEach(st -> {     // #68a: strips (see boxV)
+            int x0 = st * STRIP, m = Math.min(w, x0 + STRIP) - x0;
+            double[] s = new double[m];
+            for (int y = 0; y <= Math.min(h - 1, r); y++) for (int k = 0; k < m; k++) s[k] += t[y * w + x0 + k];
+            for (int y = 0; y < h; y++) {
+                int lo = Math.max(0, y - r), hi = Math.min(h - 1, y + r), cnt = hi - lo + 1, o0 = y * w + x0;
+                for (int k = 0; k < m; k++) o[o0 + k] = (float) (s[k] / cnt);
+                if (y + r + 1 < h) {
+                    int ia = (y + r + 1) * w + x0;
+                    for (int k = 0; k < m; k++) s[k] += t[ia + k];
+                }
+                if (y - r >= 0) {
+                    int ib = (y - r) * w + x0;
+                    for (int k = 0; k < m; k++) s[k] -= t[ib + k];
+                }
+            }
+        });
+        return o;
+    }
+
+    /** Separable local minimum over a (2r+1) x (2r+1) square. */
+    private static float[] minFilter(float[] in, int w, int h, int r) {
+        float[] t = new float[w * h], out = new float[w * h];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                float m = Float.MAX_VALUE;
+                for (int d = Math.max(0, x - r), e = Math.min(w - 1, x + r); d <= e; d++) m = Math.min(m, in[y * w + d]);
+                t[y * w + x] = m;
+            }
+        });
+        IntStream.range(0, w).parallel().forEach(x -> {
+            for (int y = 0; y < h; y++) {
+                float m = Float.MAX_VALUE;
+                for (int d = Math.max(0, y - r), e = Math.min(h - 1, y + r); d <= e; d++) m = Math.min(m, t[d * w + x]);
+                out[y * w + x] = m;
+            }
+        });
+        return out;
+    }
+
+    /** 8-bit size of noise sig (linear) at linear level y after sRGB encoding. */
+    private static double vis8(double y, double sig) {
+        y = Math.min(1, Math.max(1e-6, y));
+        double slope = y <= 0.0031308 ? 12.92 : 1.055 / 2.4 * Math.pow(y, 1 / 2.4 - 1);
+        return 255 * slope * sig;
+    }
+
+    /** lum7 = the luminance of every 7th half-res pixel (lum[7 j]), n = W2 H2. */
+    private void fusionStats(float[] lum7, int n) {
+        int ns = (n + 6) / 7;
+        float[] s = lum7.clone();
+        Arrays.sort(s);
         float hi = Math.max(1e-4f, s[(int) (ns * 0.995)]), med = Math.max(1e-6f, s[ns / 2]);
         float g0v = (float) (FUSE_HI / hi);
+        lightOk = false;
+        if (lightRule()) {
+            // #63 LIGHT RULE (user 2026-12-10; V0.203 dev07: HDR+ default, bench -DlightRule=false = old): rendered as ONE long exposure of the
+            // collected light (N frames = N x the light): the brightest LIGHT_PCT % goes to LIGHT_WHITE when
+            // that long exposure would reach white (N x b >= 1), else as far as the light goes (N x b)
+            float b = Math.max(1e-5f, s[Math.min(ns - 1, (int) (ns * (1 - LIGHT_PCT / 100)))]);
+            double nEff = 1;
+            if (devWsum != null && devWsum.length == n) {
+                float[] ws = new float[ns];
+                for (int i = 0, j = 0; j < ns; i += 7, j++) ws[j] = devWsum[i];
+                Arrays.sort(ws);
+                nEff = Math.max(1, ws[ns / 2]);
+            }
+            double need = LIGHT_WHITE / b;
+            lightOk = need <= nEff;
+            // the brightest part already reaches white (lamps, sky): nothing to stretch, the fusion's own gain stays
+            if (b < 1) g0v = (float) Math.min(need, nEff);
+            fuseDarkLog = String.format(java.util.Locale.US, ", LIGHT RULE: brightest %.3f of white, needs x%.2f, "
+                    + "collected x%.2f (frames) -> gain %.2f%s", b, need, nEff, g0v, lightOk ? " (enough light)" : " (short)");
+        }
         double boost = FUSE_TARGET / (med * g0v);
+        if (nightLiftOn()) boost = nightLift(boost, s, ns, med, hi, g0v, n);
         double lift = 1;
-        if (Boolean.getBoolean("fuseLift") && devWsum != null && refNoiseS > 0 && devWsum.length == lum.length) {
+        if (Boolean.getBoolean("fuseLift") && devWsum != null && refNoiseS > 0 && devWsum.length == n) {
             float dark = s[(int) (ns * DARK_P)];
             if (dark > 1e-7f) {
                 double want = DARK_TARGET / (dark * g0v * boost);
@@ -1480,7 +2945,7 @@ final class MergeCore {
                     float lo = s[(int) (ns * 0.05)], hi2 = s[(int) (ns * 0.15)];
                     float[] wl = new float[ns];
                     int nw = 0;
-                    for (int i = 0; i < lum.length && nw < ns; i += 7) if (lum[i] >= lo && lum[i] <= hi2) wl[nw++] = devWsum[i];
+                    for (int j = 0; j < ns && nw < ns; j++) if (lum7[j] >= lo && lum7[j] <= hi2) wl[nw++] = devWsum[7 * j];
                     double wd = 1;
                     if (nw > 100) {
                         Arrays.sort(wl, 0, nw);
@@ -1497,7 +2962,6 @@ final class MergeCore {
         boost *= lift;
         statMed = med;
         statHi = hi;
-        float[] gm = new float[w * h];
         int nev = boost <= 1.5 ? 1 : Math.min(FUSE_MAX, 1 + (int) Math.ceil(Math.log(boost) / Math.log(4)));
         float stepv = nev > 1 ? (float) Math.pow(boost, 1.0 / (nev - 1)) : 1f;
         if (shared != null) {                        // the master's synthetic exposures
@@ -1509,6 +2973,90 @@ final class MergeCore {
         fuseG0 = g0v;
         fuseNe = nev;
         fuseStep = stepv;
+        if (shared == null && toneLink != null) {    // V0.203 dev17: master - the early part before the fusion
+            Tone t = new Tone();
+            for (int i = 0; i < 4; i++) t.wb[i] = wbOwn[i] * calOfWb(i);
+            System.arraycopy(ccm, 0, t.ccm, 0, 9);
+            t.g0 = g0v;
+            t.step = stepv;
+            t.ne = nev;
+            t.early = true;
+            long mh = toneLink.masterNowNs();
+            toneLink.publishEarly(t);
+            earlyNote = String.format(java.util.Locale.US, ", #68i early rendering sent %d ms after the develop start (at %s)",
+                    now() - dvT0, wall()) + "; master clock (s): handed over " + mt(mh) + ", sent ";
+            earlySentPending = true;
+        }
+        fsG0 = g0v;
+        fsNe = nev;
+        fsStep = stepv;
+        fsBoost = boost;
+        fsReady = true;
+    }
+
+    /** Step 2's per-pixel level: black / white, white balance (soft knee where the first channel clips), shading. */
+    private float levelOf(float raw, int p, int x, float[] sr) {
+        float v = (raw - black[p]) / (white - black[p]) * gain[p];
+        float k0 = 0.85f * minGain;
+        if (v > k0) v = k0 + 0.15f * minGain * (float) Math.tanh((v - k0) / (0.15f * minGain));
+        if (sr != null) v *= shadeGain(sr, p, x);
+        return v;
+    }
+
+    /** Step 3's luminance of one quad (linear sRGB; + the brightest channel, #63). */
+    private float lumOf(float r, float g, float b) {
+        float lr = ccm[0] * r + ccm[1] * g + ccm[2] * b;
+        float lg = ccm[3] * r + ccm[4] * g + ccm[5] * b;
+        float lb = ccm[6] * r + ccm[7] * g + ccm[8] * b;
+        float lu = Math.max(0, 0.2126f * lr + 0.7152f * lg + 0.0722f * lb);
+        // #63 (V0.203 dev02, bench -DfuseMax=0 = old): the fusion sees the brightest channel too - a saturated
+        // colour (yellow labels in lamp light) got the gain of its luminance: red > 1, text gone
+        if (FUSE_CHMAX > 0) lu += FUSE_CHMAX * (Math.max(lu, Math.max(lr, Math.max(lg, lb))) - lu);
+        return lu;
+    }
+
+    private float[] lum7(float[] lum) {
+        float[] l = new float[(lum.length + 6) / 7];
+        for (int j = 0; j < l.length; j++) l[j] = lum[7 * j];
+        return l;
+    }
+
+    /** V0.210 dev10 (#68i-e): lum[7 j] from the merged data BEFORE steps 1 - 3 (same code: the same values). */
+    private float[] lum7Raw(float[] m, int fr, int fb, int fg1, int fg2) {
+        final int n = W2 * H2;
+        final float[] l = new float[(n + 6) / 7];
+        IntStream.range(0, H2).parallel().forEach(qy -> {
+            int i0 = qy * W2, first = (7 - i0 % 7) % 7;
+            if (first >= W2) return;
+            float[] s0 = shadingAt(shading, 2 * qy), s1 = shadingAt(shading, 2 * qy + 1);
+            for (int qx = first; qx < W2; qx += 7) {
+                int o = 2 * qy * W + 2 * qx;
+                float r = lev(m, o, fr, qx, s0, s1), b = lev(m, o, fb, qx, s0, s1);
+                float g = (lev(m, o, fg1, qx, s0, s1) + lev(m, o, fg2, qx, s0, s1)) / 2;
+                l[(i0 + qx) / 7] = lumOf(r, g, b);
+            }
+        });
+        return l;
+    }
+
+    private float lev(float[] m, int o, int p, int qx, float[] s0, float[] s1) {
+        return levelOf(m[o + (p / 2) * W + p % 2], p, 2 * qx + p % 2, p / 2 == 0 ? s0 : s1);
+    }
+
+    // V0.210 dev07 (#68i-a): the fusion statistics (exposures g0 / ne / step) + the master's early rendering are done
+    // right after the luminance (before the tone ratio and the SNR map): the camera phones wait less. Same values.
+    private boolean fsReady;
+    private float fsG0, fsStep;
+    private int fsNe;
+    private double fsBoost;
+
+    private float[] fuseGainFusion(float[] lum, int w, int h) {
+        if (!fsReady) fusionStats(lum7(lum), lum.length);
+        fsReady = false;
+        float g0v = fsG0, stepv = fsStep;
+        int nev = fsNe;
+        double boost = fsBoost;
+        float[] gm = new float[w * h];
         final float g0 = g0v;
         if (nev <= 1) {                              // low contrast: one exposure is enough
             Arrays.fill(gm, g0);
@@ -1519,9 +3067,29 @@ final class MergeCore {
         final float step = stepv;
         final float[] gk = new float[ne];
         for (int k = 0; k < ne; k++) gk[k] = g0 * (float) Math.pow(step, k);
+        final float inv2s2 = 1f / (2 * FUSE_SIGMA * FUSE_SIGMA);
+        final float gmax = gk[ne - 1], eps = 2f / (white - black[0]);
+        final String fNote = String.format(java.util.Locale.US, ", fusion %d exposures, %.1f EV (gain %.2f .. %.2f)",
+                ne, Math.log(boost) / Math.log(2), g0, gmax);
+        float[] gpuGm = null;
+        dvLap("fusion setup");
+        if (fz != null && w == W2 && h == H2) {       // V0.210 dev02 (#68)
+            long t = now();
+            try {
+                gpuGm = fusePyrGpu(gk, ne, inv2s2, gmax, eps, w, h);
+                fzMs += now() - t;
+                if (!fzCheck) {
+                    System.arraycopy(gpuGm, 0, gm, 0, gm.length);
+                    fuseLog = fNote;
+                    return gm;
+                }
+            } catch (Throwable e) {
+                gpuGm = null;
+                fuseGpuFail("fusion", e);
+            }
+        }
         // well-exposedness weights, normalised
         final float[][] wt = new float[ne][w * h];
-        final float inv2s2 = 1f / (2 * FUSE_SIGMA * FUSE_SIGMA);
         IntStream.range(0, h).parallel().forEach(y -> {
             for (int x = 0; x < w; x++) {
                 int i = y * w + x;
@@ -1562,12 +3130,13 @@ final class MergeCore {
                     nw = down2(gw, lw[l], lh[l]);
                     float[] u = up2(nv, lw[l + 1], lh[l + 1], lw[l], lh[l]);
                     lap = u;
-                    for (int i = 0; i < lap.length; i++) lap[i] = gv[i] - u[i];
+                    final float[] fg = gv;
+                    IntStream.range(0, lap.length).parallel().forEach(i -> u[i] = fg[i] - u[i]);   // #68c: all cores
                 } else {
                     lap = gv;
                 }
-                float[] r = res[l];
-                for (int i = 0; i < r.length; i++) r[i] += gw[i] * lap[i];
+                final float[] r = res[l], fw = gw, fl = lap;
+                IntStream.range(0, r.length).parallel().forEach(i -> r[i] += fw[i] * fl[i]);
                 gv = nv;
                 gw = nw;
             }
@@ -1576,11 +3145,11 @@ final class MergeCore {
         float[] o = res[levels - 1];
         for (int l = levels - 2; l >= 0; l--) {
             float[] u = up2(o, lw[l + 1], lh[l + 1], lw[l], lh[l]);
-            for (int i = 0; i < u.length; i++) u[i] += res[l][i];
+            final float[] rl = res[l];
+            IntStream.range(0, u.length).parallel().forEach(i -> u[i] += rl[i]);     // #68c
             o = u;
         }
         final float[] fo = o;
-        final float gmax = gk[ne - 1], eps = 2f / (white - black[0]);
         IntStream.range(0, h).parallel().forEach(y -> {
             for (int x = 0; x < w; x++) {
                 int i = y * w + x;
@@ -1588,9 +3157,59 @@ final class MergeCore {
                 gm[i] = Math.min(gmax, lo / Math.max(lum[i], eps));
             }
         });
-        fuseLog = String.format(java.util.Locale.US, ", fusion %d exposures, %.1f EV (gain %.2f .. %.2f)",
-                ne, Math.log(boost) / Math.log(2), g0, gmax);
+        fuseLog = fNote;
+        if (gpuGm != null) fzCmp("fusion", gpuGm, gm, 1e-3f);
         return gm;
+    }
+
+    /** V0.210 dev02 (#68): the weights + Laplacian pyramid + gain of fuseGainFusion on the GPU (gain left in fzG). */
+    private float[] fusePyrGpu(float[] gk, int ne, float inv2s2, float gmax, float eps, int w, int h) {
+        int levels = 1;
+        for (int lw = w, lh = h; Math.min(lw, lh) > 16; lw = (lw + 1) / 2, lh = (lh + 1) / 2) levels++;
+        int[] lw = new int[levels], lh = new int[levels];
+        lw[0] = w;
+        lh[0] = h;
+        for (int l = 1; l < levels; l++) {
+            lw[l] = (lw[l - 1] + 1) / 2;
+            lh[l] = (lh[l - 1] + 1) / 2;
+        }
+        int[] res = new int[levels];
+        for (int l = 0; l < levels; l++) {
+            res[l] = fz.plane(lw[l], lh[l]);
+            fz.fill(res[l], 0f);
+        }
+        for (int k = 0; k < ne; k++) {
+            int gv = fz.plane(w, h), gw = fz.plane(w, h);
+            fz.fuseVW(fzL, gv, gw, gk, ne, k, inv2s2);
+            for (int l = 0; l < levels; l++) {
+                int nv = -1, nw = -1;
+                if (l < levels - 1) {
+                    nv = fz.plane(lw[l + 1], lh[l + 1]);
+                    nw = fz.plane(lw[l + 1], lh[l + 1]);
+                    fz.down2(gv, nv);
+                    fz.down2(gw, nw);
+                }
+                fz.lapAcc(res[l], gw, gv, nv);
+                fz.free(gv);
+                fz.free(gw);
+                gv = nv;
+                gw = nw;
+            }
+        }
+        int o = res[levels - 1];
+        for (int l = levels - 2; l >= 0; l--) {
+            int u = fz.plane(lw[l], lh[l]);
+            fz.upAdd(o, res[l], u);
+            fz.free(o);
+            fz.free(res[l]);
+            o = u;
+        }
+        if (fzG < 0) fzG = fz.plane(w, h);
+        fz.fuseGm(o, fzL, fzG, gmax, eps);
+        fz.free(o);
+        float[] out = new float[w * h];
+        fz.get(fzG, out);
+        return out;
     }
 
     /** Pyramid reduce: [1 2 1]^2 / 16 blur at the even pixels -> ((w+1)/2) x ((h+1)/2). */
@@ -1654,6 +3273,30 @@ final class MergeCore {
     }
 
     /** Gaussian-like blur: three running-sum box passes per direction (O(1) per pixel). */
+    static final float GAIN_SMOOTH = Float.parseFloat(System.getProperty("gainSmooth", "0"));   // #63 test: sigma, 0 = off
+    static final float GAIN_EDGE = Float.parseFloat(System.getProperty("gainEdge", "1"));      // #63 test: EV where edges keep their gain
+
+    /**
+     * #63 test: small details (pen strokes on a label, 0.5 EV darker than around) got a larger fusion
+     * gain than their surroundings - lifted like a shadow, the text faded. The gain is smoothed (log,
+     * Gaussian sigma) where the pixel differs from its surroundings by less than GAIN_EDGE..2x EV;
+     * big edges (lamp / dark wall) keep their own gain (no halos).
+     */
+    private static void smoothGain(float[] gm, float[] lum, int w, int h) {
+        float[] lg = new float[gm.length], ll = new float[gm.length];
+        for (int i = 0; i < gm.length; i++) {
+            lg[i] = (float) Math.log(Math.max(1e-6f, gm[i]));
+            ll[i] = (float) Math.log(Math.max(1e-6f, lum[i]));
+        }
+        float[] bg = gauss(lg, w, h, GAIN_SMOOTH), bl = gauss(ll, w, h, GAIN_SMOOTH);
+        final double ln2 = Math.log(2);
+        for (int i = 0; i < gm.length; i++) {
+            float d = (float) (Math.abs(ll[i] - bl[i]) / ln2);
+            float a = Math.max(0f, Math.min(1f, (d - GAIN_EDGE) / GAIN_EDGE));   // 0 smooth .. 1 own
+            gm[i] = (float) Math.exp(bg[i] + (lg[i] - bg[i]) * a);
+        }
+    }
+
     private static float[] gauss(float[] in, int w, int h, float sigma) {
         int r = Math.max(1, Math.round(sigma * 0.8f));
         float[] a = in.clone(), b = new float[in.length];
@@ -1677,14 +3320,28 @@ final class MergeCore {
         });
     }
 
+    /**
+     * V0.210 dev01 (#68a): the vertical passes run over strips of STRIP columns, row by row (memory in order); the
+     * old pass went column by column (a cache miss per pixel). Every column keeps its own running sum in the same
+     * order as before: the result is bit-identical.
+     */
+    static final int STRIP = 64;
+
     private static void boxV(float[] in, float[] out, int w, int h, int r) {
         float n = 2 * r + 1;
-        IntStream.range(0, w).parallel().forEach(x -> {
-            float s = 0;
-            for (int i = -r; i <= r; i++) s += in[Math.min(h - 1, Math.max(0, i)) * w + x];
+        IntStream.range(0, (w + STRIP - 1) / STRIP).parallel().forEach(st -> {
+            int x0 = st * STRIP, m = Math.min(w, x0 + STRIP) - x0;
+            float[] s = new float[m];
+            for (int i = -r; i <= r; i++) {
+                int row = Math.min(h - 1, Math.max(0, i)) * w + x0;
+                for (int k = 0; k < m; k++) s[k] += in[row + k];
+            }
             for (int y = 0; y < h; y++) {
-                out[y * w + x] = s / n;
-                s += in[Math.min(h - 1, y + r + 1) * w + x] - in[Math.max(0, y - r) * w + x];
+                int o = y * w + x0, ia = Math.min(h - 1, y + r + 1) * w + x0, ib = Math.max(0, y - r) * w + x0;
+                for (int k = 0; k < m; k++) {
+                    out[o + k] = s[k] / n;
+                    s[k] += in[ia + k] - in[ib + k];
+                }
             }
         });
     }
@@ -1857,20 +3514,27 @@ final class MergeCore {
     // the 6/12 sigma + 2x structure test (a face's local structure is large); there the reference alone
     // (a bit noisier, but sharp). Set by PhotoBurst for the JPEG / RAW Night mode.
     static volatile boolean nightLook;
+    // HDR+ (#63 phase 1): equal stream frames like Night -> the same strict motion test (a moving mouth
+    // keeps the reference), but the normal look; no blobs / regions (every frame has the same exposure)
+    static volatile boolean plusMode;
     static final double NIGHT_ROB_LO = Double.parseDouble(System.getProperty("nightRobLo", "3.0"));
     static final double NIGHT_ROB_HI = Double.parseDouble(System.getProperty("nightRobHi", "6.0"));
     static final double NIGHT_ROB_STRUCT = Double.parseDouble(System.getProperty("nightRobStruct", "0.5"));
+    // HDR+ (#63, V0.203 dev03): a fast head moved beyond the tile search (+-3) already one frame after T;
+    // with 0.5 x the local structure tolerated, those frames were averaged (soft face, faint label text).
+    // 0.1: the face nearly as sharp as the reference alone, static parts still averaged (#7 tripod)
+    static final double PLUS_ROB_STRUCT = Double.parseDouble(System.getProperty("plusRobStruct", "0.1"));
 
     static double robLo() {
-        return nightLook ? NIGHT_ROB_LO : ROB_LO;
+        return nightLook || plusMode ? NIGHT_ROB_LO : ROB_LO;
     }
 
     static double robHi() {
-        return nightLook ? NIGHT_ROB_HI : ROB_HI;
+        return nightLook || plusMode ? NIGHT_ROB_HI : ROB_HI;
     }
 
     static double robStruct() {
-        return nightLook ? NIGHT_ROB_STRUCT : ROB_STRUCT;
+        return plusMode ? PLUS_ROB_STRUCT : nightLook ? NIGHT_ROB_STRUCT : ROB_STRUCT;
     }
     static final double ROB_STRUCT = Double.parseDouble(System.getProperty("robStruct", "2.0"));   // share of the local structure variance tolerated
 
@@ -1910,7 +3574,7 @@ final class MergeCore {
                     nChain++;
                 }
             }
-            lg.append(String.format(java.util.Locale.US, " [chain %d%%]", 100 * nChain / (sh.length * sh[0].length)));
+            lg.append(String.format(java.util.Locale.US, " [%s %d%%]", LONG_REF ? "to-first" : "chain", 100 * nChain / (sh.length * sh[0].length)));
         }
         return sh;
     }
@@ -1922,6 +3586,65 @@ final class MergeCore {
      */
     // the GPU of a photo whose develop never ran (failure): closed when the next merge starts
     private static Gpu openGpu;
+
+    /**
+     * V0.210 dev05 (#68e-b): the GPU created on its own thread (EGL context current there, released at the end: the
+     * merge thread takes it with makeCurrent). Registered as openGpu at once, so a merge that fails before it is
+     * taken still closes it (closeStaleGpu).
+     */
+    private static final class GpuStart extends Thread {
+        private final GpuFactory f;
+        private final int w, h, tile;
+        private final float[] blk;
+        private final int[] ds;
+        private volatile Gpu g;
+        private volatile Throwable err;
+        volatile long ms;
+
+        GpuStart(GpuFactory f, int w, int h, int tile, float[] blk, int[] ds) {
+            super("gpu-start");
+            this.f = f;
+            this.w = w;
+            this.h = h;
+            this.tile = tile;
+            this.blk = blk.clone();
+            this.ds = ds;
+            start();
+        }
+
+        @Override public void run() {
+            long t = System.nanoTime();
+            try {
+                Gpu c = f.create(w, h, tile, blk, ds);
+                synchronized (MergeCore.class) {
+                    openGpu = c;
+                }
+                g = c;
+                c.releaseCurrent();
+            } catch (Throwable e) {
+                err = e;
+            }
+            ms = (System.nanoTime() - t) / 1_000_000;
+        }
+
+        Gpu await() throws Throwable {
+            join();
+            if (err != null) {
+                Gpu c = g;
+                if (c != null) {
+                    synchronized (MergeCore.class) {
+                        if (openGpu == c) openGpu = null;
+                    }
+                    try {
+                        c.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                throw err;
+            }
+            return g;
+        }
+    }
 
     private void closeGpu() {
         if (gpu != null) {
@@ -1988,6 +3711,9 @@ final class MergeCore {
         float[] prevLong;
         float prevLongR = 1f;
         int[][][] prevSh;
+        float[] firstLong;          // L2 bench (LONG_REF): the first long frame (reference units) + its shifts
+        int[][][] firstSh;
+        float[] longTarget;         // ... resampled into the reference geometry, blurred (sub-pixel target)
     }
 
     private static final class GPreState {
@@ -2033,10 +3759,19 @@ final class MergeCore {
             // to the reference exposure; align on images clamped at the long frame's clip level
             final float cg = (clipLo - gbk) / rk;
             for (int i = 0; i < g.length; i++) g[i] /= rk;
-            sh = alignLong(refG, g, cg, st.prevLong, st.prevLongR, st.prevSh, lg);
+            if (LONG_REF && st.firstLong != null) {
+                sh = alignLong(refG, g, cg, st.firstLong, st.prevLongR, st.firstSh, lg);
+            } else {
+                sh = alignLong(refG, g, cg, st.prevLong, st.prevLongR, st.prevSh, lg);
+            }
             st.prevLong = g.clone();
             st.prevLongR = rk;
             st.prevSh = sh;
+            if (LONG_REF && st.firstLong == null) {
+                st.firstLong = st.prevLong;
+                st.firstSh = sh;
+                st.longTarget = gauss(warpInt(g, sh), W2, H2, 1f);
+            }
         } else {
             sh = align(refG, g);
         }
@@ -2181,12 +3916,15 @@ final class MergeCore {
                         nChain++;
                     }
                 }
-                if (lg != null) lg.append(String.format(java.util.Locale.US, " [chain %d%%]", 100 * nChain / (sh.length * sh[0].length)));
+                if (lg != null) lg.append(String.format(java.util.Locale.US, " [%s %d%%]", LONG_REF ? "to-first" : "chain", 100 * nChain / (sh.length * sh[0].length)));
             }
-            gpu.copyPlane(GP_G, GP_PREV);
+            // dev08: LONG_REF keeps the FIRST long frame in GP_PREV (+ its shifts): later frames align to it, not chained
+            if (!LONG_REF || !st.havePrev) {
+                gpu.copyPlane(GP_G, GP_PREV);
+                st.prevLongR = rk;
+                st.prevSh = sh;
+            }
             st.havePrev = true;
-            st.prevLongR = rk;
-            st.prevSh = sh;
         } else {
             sh = alignGpu(GP_REF, GP_G, 3e38f, 0f, null);
         }
@@ -2319,6 +4057,7 @@ final class MergeCore {
      */
     private double gpuFrame(int[][][] sh, float rk, int k, int refIdx, boolean isLong, boolean natK,
                             float clipG, float gbk, StringBuilder lg) {
+        long tq = now();
         gpu.setShifts(sh);
         double wm = 1;
         final double kS2 = noiseS[Math.min(k, noiseS.length - 1)], kO2 = noiseO[Math.min(k, noiseO.length - 1)];
@@ -2327,38 +4066,507 @@ final class MergeCore {
             final double rS = noiseS[refIdx], rO = noiseO[refIdx];
             final boolean doNear = isLong && !Boolean.getBoolean("oldStruct");
             final boolean doClipQ = isLong && !Boolean.getBoolean("oldClipRob");
-            java.nio.FloatBuffer smp = gpu.samples(rk, clipG, doNear);
+            java.nio.FloatBuffer smp = gpu.samples(rk, clipG, doNear);    // (the map waits for the GPU)
+            gfSmp += now() - tq;
+            tq = now();
             double[] bias = biasOf(smp);
+            gfBias += now() - tq;
             if (lg != null) lg.append(String.format(java.util.Locale.US, " [bias %.2f/%.2f/%.2f]", bias[0], bias[1], bias[2]));
+            tq = now();
             wm = gpu.weights(bias, doNear, doClipQ, rS, rO, kS2, kO2, RR, rk, Boolean.getBoolean("oldErode"));
+            gfRob += now() - tq;
+            gfMean += gpu.takeMeanMs();
         }
         if (isLong) {
+            tq = now();
             int[] ds = bayerOrder();
             gpu.longMaps(rk, CLIP_USE_LO * white, CLIP_USE_HI * white, CLIP_GROW, gaussR(CLIP_FEATHER),
                     !Boolean.getBoolean("oldFeather"), CLIP_PIXEL, gaussR(1.5f), (black[ds[1]] + black[ds[2]]) / 2);
+            gfLong += gpuLap(tq);
         }
+        if (!natK && blobOn()) {                      // #62 C: moving things whole from the reference
+            float[] we = new float[W2 * H2];
+            float[] use = isLong ? new float[W2 * H2] : null;
+            float[] use0 = isLong && rgClip != null ? new float[W2 * H2] : null;
+            gpu.readWeights(we, use, use0);
+            double bf = motionBlobs(we, use, use0, k);
+            if (bf > 0) gpu.writeWeights(we);
+            if (lg != null) blobNote(lg, bf);
+        }
+        tq = now();
         gpu.accumulate(isLong, natK, rk, kS2, kO2, RR);
+        gfAcc += gpuLap(tq);
         return wm;
     }
 
-    /** The black-level bias from the GPU's samples (same rule as robustWeightsCpu). */
-    private double[] biasOf(java.nio.FloatBuffer smp) {
-        // the same bias as the CPU (median of the dark sample differences, per colour)
-        final double[] bias = new double[3];
-        final int M = (W2 * H2 + 6) / 7;
-        for (int c = 0; c < 3; c++) {
-            int nS = 0;
-            float[] s = new float[Math.max(1, W2 * H2 / 49)];
-            for (int j = 0; j < M && nS < s.length; j++) {
-                float mr0 = smp.get(j * 6 + 2 * c), mf0 = smp.get(j * 6 + 2 * c + 1);
-                if (mr0 < 8f && mf0 < 8f) s[nS++] = mr0 - mf0;
+    // ---- #62 C (2026-12-09): moving things (faces) WHOLE from the reference. The per-pixel test
+    // took pieces of a moving face from frames ~0.3 s apart (HDR #226 / #227: doubled eyes, patchy
+    // skin). Where a frame is clearly rejected over an AREA (not because it is clipped itself), its
+    // weight is 0 in a grown, feathered region around it: there the image comes from the reference
+    // (and the frames that matched it there). Mask at quarter resolution (1 px = 4 sensor px).
+    static final int BLOB_SEED_R = Integer.getInteger("blobSeedR", 2);     // cluster test: 5x5 px
+    static final float BLOB_SEED = Float.parseFloat(System.getProperty("blobSeed", "0.3"));   // rejected share
+    // rejected = weight below BLOB_LO (ramp up to BLOB_HI): real motion gives solid areas of ~0,
+    // noise in dim scenes only scattered partial weights (the first try, 0.2..0.6, took 20-50 % of
+    // static dim bench scenes as moving: noisier)
+    static final float BLOB_LO = Float.parseFloat(System.getProperty("blobLo", "0.2"));
+    static final float BLOB_HI = Float.parseFloat(System.getProperty("blobHi", "0.6"));
+    static final int BLOB_R = Integer.getInteger("blobR", 12);            // growth (48 sensor px)
+    static final int BLOB_F = Integer.getInteger("blobF", 6);              // feather (24 sensor px)
+
+    private static int blobDumpN;
+
+    // ---- #62 regions (2026-12-09, the user's rule): a MOVING area comes from ONE frame - not always the
+    // reference. HDR #314 / #318 / #322: half a face from the dark ISO-50 reference (x16-22 brighter:
+    // noise, colour blotches) next to the clean merged half, seam through the face. Now: the frames'
+    // motion clusters are joined, grown to whole objects (REG_R) and feathered (REG_F); per object
+    // the source is chosen - sharp: the FASTEST frame where the object is bright enough (MOVE_SNR, the
+    // noise model), else the best-lit one; natural blur: the best-lit frame plus its consecutive
+    // frames of the same settings (~1/31 s: one continuous exposure). Frames whose MOVING pixels are
+    // clipped (> MOVE_CLIP) are not used (a lamp held in the hand); static clipped pixels do not count.
+    boolean moveNatural;                          // Movement "natural blur" (set by PhotoBurst / the bench)
+    long[] moveExpNs, moveTsNs;                   // per frame: exposure, sensor timestamp (optional)
+    long movePeriodNs;
+    // per frame (optional): its slot (frame periods after T, by the end of the exposure) and the middle /
+    // half width of the planned slots of all plan frames with its settings. The phones' longer frames can
+    // land a slot apart (#322: left +427/461/494 ms, right +461/494/527 ms): of equal frames the one
+    // nearest the middle is taken - a moment both phones have (the "earliest" gave 427 / 461 ms).
+    double[] moveSlot, movePref, moveHalf;
+    static final int REG_R = Integer.getInteger("regR", 32);      // quarter px (128 sensor px): whole objects
+    static final int REG_F = Integer.getInteger("regF", 16);      // feather (64 sensor px each side)
+    static final double MOVE_SNR = Double.parseDouble(System.getProperty("moveSnr", "20"));
+    static final double MOVE_CLIP = Double.parseDouble(System.getProperty("moveClip", "0.01"));
+    private byte[][] rgSeed, rgClip;              // per frame (quarter res) during one merge
+
+    /** Quarter-res map of the reference's clipped parts (any pixel of the 4x4 block near white). */
+    private byte[] clipQuarter(Raw r) {
+        final int w4 = Math.max(1, W2 / 2), h4 = Math.max(1, H2 / 2);
+        final byte[] c = new byte[w4 * h4];
+        final float lim = CLIP_USE_HI * white;
+        IntStream.range(0, h4).parallel().forEach(y -> {
+            for (int x = 0; x < w4; x++) {
+                int mx = 0;
+                for (int dy = 0; dy < 4; dy++)
+                    for (int dx = 0; dx < 4; dx++)
+                        mx = Math.max(mx, r.get(Math.min(H - 1, 4 * y + dy), Math.min(W - 1, 4 * x + dx)));
+                if (mx >= lim) c[y * w4 + x] = 1;
             }
-            if (nS > 200) {
-                Arrays.sort(s, 0, nS);
-                bias[c] = s[nS / 2];
+        });
+        return c;
+    }
+
+    /** Value of Bayer pixel d of quad (qx, qy) of frame k in reference units (as the accumulation). */
+    private float sampleRef(Raw r, int[][][] sh, float rk, boolean isRef, int qy, int qx, int d) {
+        if (isRef) return r.get(2 * qy + d / 2, 2 * qx + d % 2);
+        float fy = Math.max(0, Math.min(H2 - 1.001f, qy + shiftF(sh, qy, qx, 0)));
+        float fx = Math.max(0, Math.min(W2 - 1.001f, qx + shiftF(sh, qy, qx, 1)));
+        int sy = (int) fy, sx = (int) fx;
+        float ay = fy - sy, ax = fx - sx;
+        int yy = 2 * sy + d / 2, xx = 2 * sx + d % 2;
+        float v = (1 - ay) * (1 - ax) * r.get(yy, xx) + (1 - ay) * ax * r.get(yy, xx + 2)
+                + ay * (1 - ax) * r.get(yy + 2, xx) + ay * ax * r.get(yy + 2, xx + 2);
+        if (rk > 1f) v = black[d] + (v - black[d]) / rk;
+        return v;
+    }
+
+    /** The regions step (acc / wsum: the sums before the division); returns the log note or "". */
+    private String moveRegions(Frames frames, int n, int refIdx, short[] buf, float[] acc, float[] wsum,
+                               int[][][][] sh, float[] rk, float[] refQ) {
+        final int w4 = Math.max(1, W2 / 2), h4 = Math.max(1, H2 / 2), n4 = w4 * h4;
+        float[] a = new float[n4], b = new float[n4];
+        final byte[] core = new byte[n4];
+        int nCore = 0;
+        for (int k = 0; k < n; k++) {
+            byte[] s = rgSeed[k];
+            if (s == null) continue;
+            for (int i = 0; i < n4; i++) {
+                if (s[i] != 0 && core[i] == 0) {
+                    core[i] = 1;
+                    a[i] = 1f;
+                    nCore++;
+                }
             }
         }
+        if (nCore == 0) return "";
+        // support: grown by R + 2F; alpha 1 up to R, feathered to 0 at R + 2F
+        boxH(a, b, w4, h4, REG_R + REG_F);
+        boxV(b, a, w4, h4, REG_R + REG_F);
+        for (int i = 0; i < n4; i++) a[i] = a[i] > 1e-6f ? 1f : 0f;
+        final float[] alpha = new float[n4];
+        boxH(a, b, w4, h4, REG_F);
+        boxV(b, alpha, w4, h4, REG_F);
+        // objects: connected parts of the support
+        final int[] lab = new int[n4];
+        int nl = 0;
+        int[] stack = new int[n4];
+        java.util.List<int[]> boxes = new java.util.ArrayList<>();      // x0, y0, x1, y1 (quarter px)
+        for (int i0 = 0; i0 < n4; i0++) {
+            if (alpha[i0] <= 1e-4f || lab[i0] != 0) continue;
+            int id = ++nl, sp = 0;
+            int[] bx = {i0 % w4, i0 / w4, i0 % w4, i0 / w4};
+            lab[i0] = id;
+            stack[sp++] = i0;
+            while (sp > 0) {
+                int i = stack[--sp], x = i % w4, y = i / w4;
+                bx[0] = Math.min(bx[0], x);
+                bx[1] = Math.min(bx[1], y);
+                bx[2] = Math.max(bx[2], x);
+                bx[3] = Math.max(bx[3], y);
+                int[] nb = {x > 0 ? i - 1 : -1, x < w4 - 1 ? i + 1 : -1, y > 0 ? i - w4 : -1, y < h4 - 1 ? i + w4 : -1};
+                for (int j : nb) {
+                    if (j >= 0 && lab[j] == 0 && alpha[j] > 1e-4f) {
+                        lab[j] = id;
+                        stack[sp++] = j;
+                    }
+                }
+            }
+            boxes.add(bx);
+        }
+        stack = null;
+        // per object: brightness (median of the reference over its moving pixels), clipped share per frame
+        final double R = white - (black[0] + black[1] + black[2] + black[3]) / 4.0;
+        final int[] coreN = new int[nl + 1];
+        final int[][] clipN = new int[nl + 1][n];
+        java.util.List<java.util.List<Float>> vals = new java.util.ArrayList<>();
+        for (int c = 0; c <= nl; c++) vals.add(new java.util.ArrayList<>());
+        for (int i = 0; i < n4; i++) {
+            if (core[i] == 0 || lab[i] == 0) continue;
+            int c = lab[i];
+            coreN[c]++;
+            if (i < refQ.length) vals.get(c).add(refQ[i]);
+            for (int k = 0; k < n; k++) {
+                byte[] cq = rgClip[k] != null ? rgClip[k] : rgClip[refIdx];
+                if (cq != null && cq[i] != 0) clipN[c][k]++;
+            }
+        }
+        final int[][] src = new int[nl + 1][];          // frames per object (null: stays as merged)
+        StringBuilder note = new StringBuilder(" [regions:");
+        double P = movePeriodNs > 0 ? movePeriodNs : 33_333_333;
+        for (int c = 1; c <= nl; c++) {
+            java.util.List<Float> v = vals.get(c);
+            java.util.Collections.sort(v);
+            double x = v.isEmpty() ? 0 : Math.max(0, v.get(v.size() / 2)) / R;    // reference units, 0..1
+            java.util.List<Integer> cand = new java.util.ArrayList<>();
+            for (int k = 0; k < n; k++) {
+                if (k != refIdx && sh[k] == null) continue;                        // not merged
+                if (clipN[c][k] > MOVE_CLIP * Math.max(1, coreN[c])) continue;     // its moving part clipped
+                cand.add(k);
+            }
+            final float[] lt = new float[n];
+            for (int k = 0; k < n; k++) lt[k] = k == refIdx ? 1f : Math.max(1e-3f, rk[k]);
+            // best-lit: frames within 5 % count as equal, then the EARLIEST (both phones must take the
+            // same frame: each measures the ratios a little differently, x22.0 / x21.9)
+            int best = refIdx;
+            for (int k : cand) {
+                if (!cand.contains(best) || lt[k] > 1.05f * lt[best]) best = k;
+                else if (lt[k] >= lt[best] / 1.05f && preferMoment(k, best)) best = k;
+            }
+            int pick = best;
+            String why = "best-lit";
+            if (cand.isEmpty()) {
+                pick = refIdx;
+                why = "all clipped";
+            } else if (!moveNatural) {
+                // sharp: the fastest frame that is bright enough (same exposure: the most light)
+                java.util.List<Integer> ord = new java.util.ArrayList<>(cand);
+                ord.sort((p, q) -> {
+                    long ep = expOf(p, lt), eq = expOf(q, lt);
+                    if (Math.abs(ep - eq) > 0.15 * Math.max(ep, eq)) return Long.compare(ep, eq);
+                    if (Math.max(lt[p], lt[q]) > 1.05f * Math.min(lt[p], lt[q])) return Float.compare(lt[q], lt[p]);
+                    return preferMoment(p, q) ? -1 : preferMoment(q, p) ? 1 : 0;   // the same settings
+                });
+                for (int k : ord) {
+                    double xk = Math.min(1, x * lt[k]);
+                    double snr = xk / Math.sqrt(Math.max(1e-12, noiseS[k] * xk + noiseO[k]));
+                    if (snr >= MOVE_SNR) {
+                        pick = k;
+                        why = String.format(java.util.Locale.US, "SNR %.0f", snr);
+                        break;
+                    }
+                }
+            }
+            java.util.List<Integer> set = new java.util.ArrayList<>();
+            set.add(pick);
+            if (moveNatural && moveTsNs != null && moveExpNs != null && expOf(pick, lt) >= 0.9 * P) {
+                // natural blur: the consecutive frames of the same settings around the pick
+                for (int dir = -1; dir <= 1; dir += 2) {
+                    long t = moveTsNs[pick];
+                    boolean found = true;
+                    while (found) {
+                        found = false;
+                        for (int k : cand) {
+                            if (set.contains(k) || Math.abs(lt[k] / lt[pick] - 1) > 0.05f) continue;
+                            if (Math.abs(expOf(k, lt) - expOf(pick, lt)) > 0.15 * expOf(pick, lt)) continue;
+                            if (!inPlanRange(k, pick)) continue;          // both phones: the planned slots only
+                            long dt = (moveTsNs[k] - t) * dir;
+                            if (Math.abs(dt - P) < 0.25 * P) {
+                                set.add(k);
+                                t = moveTsNs[k];
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (set.size() > 1) why += ", natural x" + set.size();
+            }
+            int area = 0;
+            for (int i = 0; i < n4; i++) if (lab[i] == c && alpha[i] > 0.5f) area++;
+            note.append(String.format(java.util.Locale.US, " %d%%: frame %s (%s, x%.0f)", Math.round(100.0 * area / n4),
+                    set.toString().replace(" ", ""), why, x * R));
+            if (set.size() == 1 && set.get(0) == refIdx) continue;   // the reference: the merge has it already
+            int[] sa = new int[set.size()];
+            for (int j = 0; j < sa.length; j++) sa[j] = set.get(j);
+            src[c] = sa;
+        }
+        note.append(']');
+        // the chosen frames into per-object buffers (each frame read once), then blended into the sums
+        final float[][] sum = new float[nl + 1][];
+        for (int c = 1; c <= nl; c++) {
+            if (src[c] == null) continue;
+            int[] bx = boxes.get(c - 1);
+            sum[c] = new float[(2 * (bx[2] - bx[0] + 1)) * (2 * (bx[3] - bx[1] + 1)) * 4];
+        }
+        for (int k = 0; k < n; k++) {
+            boolean need = false;
+            for (int c = 1; c <= nl; c++) if (src[c] != null) for (int s : src[c]) need |= s == k;
+            if (!need) continue;
+            frames.read(k, buf);
+            fixWarm(buf, k);
+            fixBlack(buf, k, new StringBuilder());
+            final Raw r = new Raw(buf);
+            final int kk = k;
+            for (int c = 1; c <= nl; c++) {
+                if (src[c] == null) continue;
+                boolean has = false;
+                for (int s : src[c]) has |= s == k;
+                if (!has) continue;
+                final int[] bx = boxes.get(c - 1);
+                final int qx0 = 2 * bx[0], qy0 = 2 * bx[1], qw = 2 * (bx[2] - bx[0] + 1);
+                final int qh = 2 * (bx[3] - bx[1] + 1), cc = c;
+                final float[] sm = sum[c];
+                IntStream.range(0, qh).parallel().forEach(ly -> {
+                    int qy = qy0 + ly;
+                    if (qy >= H2) return;
+                    for (int lx = 0; lx < qw; lx++) {
+                        int qx = qx0 + lx;
+                        if (qx >= W2) continue;
+                        int i4 = Math.min(h4 - 1, qy / 2) * w4 + Math.min(w4 - 1, qx / 2);
+                        if (lab[i4] != cc) continue;
+                        for (int d = 0; d < 4; d++)
+                            sm[(ly * qw + lx) * 4 + d] += sampleRef(r, sh[kk], rk[kk], kk == refIdx, qy, qx, d);
+                    }
+                });
+            }
+        }
+        for (int c = 1; c <= nl; c++) {
+            if (src[c] == null) continue;
+            final int[] bx = boxes.get(c - 1);
+            final int qx0 = 2 * bx[0], qy0 = 2 * bx[1], qw = 2 * (bx[2] - bx[0] + 1);
+            final int qh = 2 * (bx[3] - bx[1] + 1), cc = c;
+            final float[] sm = sum[c];
+            final int ns = src[c].length;
+            float wsrc = 0;
+            for (int s : src[c]) wsrc += s == refIdx ? 1f : Math.max(1f, rk[s]);
+            final float ws = wsrc;
+            IntStream.range(0, qh).parallel().forEach(ly -> {
+                int qy = qy0 + ly;
+                if (qy >= H2) return;
+                for (int lx = 0; lx < qw; lx++) {
+                    int qx = qx0 + lx;
+                    if (qx >= W2) continue;
+                    int i4 = Math.min(h4 - 1, qy / 2) * w4 + Math.min(w4 - 1, qx / 2);
+                    if (lab[i4] != cc) continue;
+                    float al = Math.min(1f, alpha[i4]);
+                    int q = qy * W2 + qx;
+                    float w0 = wsum[q], w1 = (1 - al) * w0 + al * ws;
+                    for (int d = 0; d < 4; d++) {
+                        int j = (2 * qy + d / 2) * W + 2 * qx + d % 2;
+                        float norm = acc[j] / w0, s = sm[(ly * qw + lx) * 4 + d] / ns;
+                        acc[j] = ((1 - al) * norm + al * s) * w1;
+                    }
+                    wsum[q] = w1;
+                }
+            });
+        }
+        return note.toString();
+    }
+
+    /** Of two frames with the same settings: true when k is the better moment (nearest the planned middle, else earlier). */
+    private boolean preferMoment(int k, int b) {
+        if (moveSlot != null && movePref != null && k < moveSlot.length && b < moveSlot.length
+                && !Double.isNaN(movePref[k]) && !Double.isNaN(movePref[b])) {
+            double dk = Math.abs(moveSlot[k] - movePref[k]), db = Math.abs(moveSlot[b] - movePref[b]);
+            if (Math.abs(dk - db) > 0.25) return dk < db;
+        }
+        return tsOf(k) < tsOf(b);
+    }
+
+    /** Natural blur: frame k lies within the planned slots of the pick's settings (or no plan data). */
+    private boolean inPlanRange(int k, int pick) {
+        if (moveSlot == null || movePref == null || moveHalf == null || pick >= movePref.length || k >= moveSlot.length
+                || Double.isNaN(movePref[pick])) return true;
+        return Math.abs(moveSlot[k] - movePref[pick]) <= moveHalf[pick] + 0.5;
+    }
+
+    /** Capture order of frame k (sensor timestamp; without it the frame index). */
+    private long tsOf(int k) {
+        return moveTsNs != null && k < moveTsNs.length ? moveTsNs[k] : k;
+    }
+
+    /** Exposure of frame k (ns; without the timing data: its light ratio as the order). */
+    private long expOf(int k, float[] lt) {
+        if (moveExpNs != null && k < moveExpNs.length) return moveExpNs[k];
+        return Math.round(lt[k] * 1e6);
+    }
+
+    /** Not for Night (to be discussed, #62), astro (tripod: static scene) or the bench switch noBlob. */
+    private boolean blobOn() {
+        return !nightLook && !plusMode && !astro && !Boolean.getBoolean("noBlob");
+    }
+
+    private static void blobNote(StringBuilder lg, double bf) {
+        if (bf > 0) lg.append(String.format(java.util.Locale.US, " [moving %.1f%% from the reference]", 100 * bf));
+    }
+
+    /**
+     * Sets the frame's weights to 0 in the grown motion regions (use: a longer frame's clip map, or
+     * null); returns the share of the image in these regions (0: nothing changed).
+     */
+    private double motionBlobs(float[] we, float[] use, float[] use0, int k) {
+        final int w4 = Math.max(1, W2 / 2), h4 = Math.max(1, H2 / 2), n4 = w4 * h4;
+        final float[] a = new float[n4], b = new float[n4];
+        final float[] cu = use0 != null ? use0 : use;     // regions: the frame's own clip ramp (not widened)
+        if (rgClip != null && cu != null && k >= 0 && k < rgClip.length) {   // regions: the frame's clipped parts
+            byte[] cq = new byte[n4];
+            for (int y = 0; y < h4; y++) {
+                for (int x = 0; x < w4; x++) {
+                    for (int d = 0; d < 4; d++) {
+                        int i = Math.min(H2 - 1, 2 * y + d / 2) * W2 + Math.min(W2 - 1, 2 * x + d % 2);
+                        if (cu[i] < 0.5f) cq[y * w4 + x] = 1;
+                    }
+                }
+            }
+            rgClip[k] = cq;
+        }
+        IntStream.range(0, h4).parallel().forEach(y -> {
+            for (int x = 0; x < w4; x++) {
+                float s = 0;
+                for (int d = 0; d < 4; d++) {
+                    int i = Math.min(H2 - 1, 2 * y + d / 2) * W2 + Math.min(W2 - 1, 2 * x + d % 2);
+                    if (use != null && use[i] < 0.5f) continue;   // its own clipping, not motion
+                    s += Math.min(1f, Math.max(0f, (BLOB_HI - we[i]) / (BLOB_HI - BLOB_LO)));
+                }
+                a[y * w4 + x] = s / 4;
+            }
+        });
+        boxH(a, b, w4, h4, BLOB_SEED_R);
+        boxV(b, a, w4, h4, BLOB_SEED_R);
+        int seeds = 0;
+        for (int i = 0; i < n4; i++) {
+            boolean s = a[i] >= BLOB_SEED;               // a cluster, not single noisy pixels / thin edges
+            a[i] = s ? 1f : 0f;
+            if (s) seeds++;
+        }
+        if (rgSeed != null && k >= 0 && k < rgSeed.length && seeds > 0) {     // regions: the frame's motion clusters
+            byte[] sb = new byte[n4];
+            for (int i = 0; i < n4; i++) sb[i] = a[i] > 0 ? (byte) 1 : 0;
+            rgSeed[k] = sb;
+        }
+        if (seeds == 0) return 0;
+        boxH(a, b, w4, h4, BLOB_R + BLOB_F);           // grown by R + F ...
+        boxV(b, a, w4, h4, BLOB_R + BLOB_F);
+        for (int i = 0; i < n4; i++) a[i] = a[i] > 1e-6f ? 1f : 0f;
+        boxH(a, b, w4, h4, BLOB_F);                    // ... feathered: 1 up to R, 0 at R + 2F
+        boxV(b, a, w4, h4, BLOB_F);
+        String dump = System.getProperty("blobDump");  // bench: the mask as a PGM per frame
+        if (dump != null) {
+            try (java.io.OutputStream os = new java.io.FileOutputStream(dump + "_" + (blobDumpN++) + ".pgm")) {
+                os.write(("P5 " + w4 + " " + h4 + " 255\n").getBytes());
+                byte[] px = new byte[n4];
+                for (int i = 0; i < n4; i++) px[i] = (byte) Math.round(255 * Math.min(1f, a[i]));
+                os.write(px);
+            } catch (java.io.IOException ignored) {
+            }
+        }
+        IntStream.range(0, H2).parallel().forEach(y -> {
+            int yy = Math.min(h4 - 1, y / 2);
+            for (int x = 0; x < W2; x++) {
+                float f = a[yy * w4 + Math.min(w4 - 1, x / 2)];
+                if (f > 0) we[y * W2 + x] *= 1f - Math.min(1f, f);
+            }
+        });
+        int c = 0;
+        for (int i = 0; i < n4; i++) if (a[i] > 0.5f) c++;
+        return Math.max(1e-6, c / (double) n4);
+    }
+
+    /** V0.210 dev10 (#68e-d): groups of 256 sampled quads (GpuRobust SAMPLES: dark counts per group). */
+    static int smpGroups(int m) {
+        return (m + 255) / 256;
+    }
+
+    /**
+     * The black-level bias from the GPU's samples (same rule as robustWeightsCpu): per colour the median of the first
+     * cap dark differences (reference - frame, both < 8 DN) in quad order. V0.210 dev10 (#68e-d): only the groups of
+     * 256 quads with dark pairs are read (counted by the GPU), and the median is selected, not sorted - the same values.
+     */
+    private double[] biasOf(java.nio.FloatBuffer smp) {
+        final double[] bias = new double[3];
+        final int M = (W2 * H2 + 6) / 7, cap = Math.max(1, W2 * H2 / 49), G = smpGroups(M);
+        final java.nio.FloatBuffer src = smp.duplicate();
+        final float[] cnt = new float[3 * G];
+        src.position(6 * M);
+        src.get(cnt, 0, 3 * G);
+        final float[] blk = new float[512];
+        for (int c = 0; c < 3; c++) {
+            float[] sc = new float[cap];
+            int n = 0;
+            for (int g = 0; g < G && n < cap; g++) {
+                if (cnt[g * 3 + c] == 0f) continue;
+                int j0 = g * 256, nq = Math.min(256, M - j0);
+                src.position((c * M + j0) * 2);
+                src.get(blk, 0, 2 * nq);
+                for (int q = 0; q < nq && n < cap; q++) {
+                    float mr0 = blk[2 * q], mf0 = blk[2 * q + 1];
+                    if (mr0 < 8f && mf0 < 8f) sc[n++] = mr0 - mf0;
+                }
+            }
+            if (n > 200) bias[c] = selectK(sc, n, n / 2);
+        }
         return bias;
+    }
+
+    /** The k-th smallest of a[0..n) (= a sorted, then a[k]); a is reordered. */
+    static float selectK(float[] a, int n, int k) {
+        int lo = 0, hi = n - 1;
+        while (hi > lo) {
+            int mid = (lo + hi) >>> 1;                // median of three as the pivot
+            if (a[mid] < a[lo]) swapF(a, mid, lo);
+            if (a[hi] < a[lo]) swapF(a, hi, lo);
+            if (a[hi] < a[mid]) swapF(a, hi, mid);
+            float p = a[mid];
+            int i = lo, j = hi;
+            while (i <= j) {
+                while (a[i] < p) i++;
+                while (a[j] > p) j--;
+                if (i <= j) {
+                    swapF(a, i, j);
+                    i++;
+                    j--;
+                }
+            }
+            if (k <= j) hi = j;
+            else if (k >= i) lo = i;
+            else return a[k];
+        }
+        return a[k];
+    }
+
+    private static void swapF(float[] a, int i, int j) {
+        float t = a[i];
+        a[i] = a[j];
+        a[j] = t;
     }
 
     private float[] robustWeightsCpu(Raw r, int[][][] sh, float rk, int k, int refIdx, boolean isLong, float clipG,
@@ -2707,8 +4915,520 @@ final class MergeCore {
         return out;
     }
 
+    // ---- #63 point 3: merge in the frequency domain (Hasinoff et al. 2016, section 5). Bench switch,
+    // CPU only, HDR+ (equal exposures). Per Bayer position (4 half-res planes), overlapping TxT tiles
+    // (half overlap, raised-cosine analysis window, sum = 1): per frequency the frame is pulled to the
+    // reference where it differs more than the noise (A = |D|^2 / (|D|^2 + c var)), the result is
+    // averaged, then a Wiener shrink per frequency with the noise left after the merge.
+    static final boolean FREQ_MERGE = Boolean.parseBoolean(System.getProperty("freqMerge", "false"));
+    static final int FM_T = Integer.getInteger("fmTile", 16);
+    static final double FM_C = Double.parseDouble(System.getProperty("fmC", "8"));
+    static final double FM_S = Double.parseDouble(System.getProperty("fmS", "1"));
+    static final double FM_LO = Double.parseDouble(System.getProperty("fmLo", "0.25"));
+    static final boolean FM_WIENER = !Boolean.getBoolean("fmNoWiener");
+    static final boolean FM_SUB = !Boolean.getBoolean("fmNoSub");
+    static final int[] FM_DBG = System.getProperty("fmDbg") == null ? null
+            : java.util.Arrays.stream(System.getProperty("fmDbg").split(",")).mapToInt(Integer::parseInt).toArray();          // sub-pixel shift per tile
+    static final int FM_LK_R = Integer.getInteger("fmLkR", 12);            // Lucas-Kanade half window (quads)
+
+    private final class FreqMerge {
+        final int T = FM_T, S = FM_T / 2, ny, nx;
+        final float[] win = new float[FM_T * FM_T];
+        final double w2, wsum1;
+        final float[][] sum = new float[4][];      // planes, black subtracted (reference + merged frames)
+        final float[][] ref = new float[4][];
+        final float[][] tMean = new float[4][];    // per tile: mean reference signal (DN)
+        final float[][] sumA = new float[4][], sumB = new float[4][];
+        final double nS, nO, R;
+        final int[] rev;
+        final float[] cs, sn;
+        int n = 1;
+        final float[] refGb;                        // reference green (half res), blurred: sub-pixel shifts
+        double subSum;
+        long subN;
+
+        FreqMerge(Raw rr, float[] refG, double nS, double nO) {
+            refGb = FM_SUB ? gauss(refG, W2, H2, 1f) : null;
+            this.nS = nS;
+            this.nO = nO;
+            R = white - (black[0] + black[1] + black[2] + black[3]) / 4.0;
+            ny = (H2 - 1 + S) / S + 1;
+            nx = (W2 - 1 + S) / S + 1;
+            double a = 0, b = 0;
+            for (int y = 0; y < T; y++)
+                for (int x = 0; x < T; x++) {
+                    double wy = 0.5 - 0.5 * Math.cos(2 * Math.PI * (y + 0.5) / T);
+                    double wx = 0.5 - 0.5 * Math.cos(2 * Math.PI * (x + 0.5) / T);
+                    win[y * T + x] = (float) (wy * wx);
+                    a += wy * wx * wy * wx;
+                    b += wy * wx;
+                }
+            w2 = a;
+            wsum1 = b;
+            int lg = Integer.numberOfTrailingZeros(T);
+            rev = new int[T];
+            for (int i = 0; i < T; i++) rev[i] = Integer.reverse(i) >>> (32 - lg);
+            cs = new float[T / 2];
+            sn = new float[T / 2];
+            for (int i = 0; i < T / 2; i++) {
+                cs[i] = (float) Math.cos(2 * Math.PI * i / T);
+                sn[i] = (float) -Math.sin(2 * Math.PI * i / T);
+            }
+            for (int d = 0; d < 4; d++) {
+                final int dd = d;
+                final float bk = black[d];
+                float[] p = new float[W2 * H2];
+                IntStream.range(0, H2).parallel().forEach(qy -> {
+                    for (int qx = 0; qx < W2; qx++) p[qy * W2 + qx] = rr.get(2 * qy + dd / 2, 2 * qx + dd % 2) - bk;
+                });
+                ref[d] = p;
+                sum[d] = p.clone();
+                sumA[d] = new float[ny * nx];
+                sumB[d] = new float[ny * nx];
+                float[] tm = new float[ny * nx];
+                IntStream.range(0, ny).parallel().forEach(ty -> {
+                    for (int tx = 0; tx < nx; tx++) {
+                        double s = 0;
+                        int oy = ty * S - S, ox = tx * S - S;
+                        for (int y = 0; y < T; y++) {
+                            int yy = Math.max(0, Math.min(H2 - 1, oy + y));
+                            for (int x = 0; x < T; x++)
+                                s += win[y * T + x] * p[yy * W2 + Math.max(0, Math.min(W2 - 1, ox + x))];
+                        }
+                        tm[ty * nx + tx] = (float) Math.max(0, s / wsum1);
+                    }
+                });
+                tMean[d] = tm;
+            }
+        }
+
+        /** Noise variance of one pixel (DN^2) at signal x (DN, black subtracted). */
+        double var(double x) {
+            return (nS * Math.max(0, x) / R + nO) * R * R;
+        }
+
+        /** In-place 1D FFT of length T (stride st from off); inverse without the 1/T. */
+        void fft(float[] re, float[] im, int off, int st, boolean inv) {
+            for (int i = 0; i < T; i++) {
+                int j = rev[i];
+                if (j > i) {
+                    int a = off + i * st, b = off + j * st;
+                    float t = re[a]; re[a] = re[b]; re[b] = t;
+                    t = im[a]; im[a] = im[b]; im[b] = t;
+                }
+            }
+            for (int len = 2; len <= T; len <<= 1) {
+                int half = len >> 1, step = T / len;
+                for (int i = 0; i < T; i += len)
+                    for (int k = 0; k < half; k++) {
+                        float wr = cs[k * step], wi = inv ? -sn[k * step] : sn[k * step];
+                        int a = off + (i + k) * st, b = off + (i + k + half) * st;
+                        float xr = re[b] * wr - im[b] * wi, xi = re[b] * wi + im[b] * wr;
+                        re[b] = re[a] - xr;
+                        im[b] = im[a] - xi;
+                        re[a] += xr;
+                        im[a] += xi;
+                    }
+            }
+        }
+
+        void fft2(float[] re, float[] im, boolean inv) {
+            for (int y = 0; y < T; y++) fft(re, im, y * T, 1, inv);
+            for (int x = 0; x < T; x++) fft(re, im, x, T, inv);
+        }
+
+        /** Windowed tile of a plane into re (im = 0). */
+        void load(float[] p, int oy, int ox, float[] re, float[] im) {
+            for (int y = 0; y < T; y++) {
+                int yy = Math.max(0, Math.min(H2 - 1, oy + y));
+                for (int x = 0; x < T; x++) {
+                    re[y * T + x] = win[y * T + x] * p[yy * W2 + Math.max(0, Math.min(W2 - 1, ox + x))];
+                    im[y * T + x] = 0;
+                }
+            }
+        }
+
+        /** Inverse-FFT'd tile (re, scaled 1/T^2) added into the plane (inside the image only). */
+        void addBack(float[] re, float[] dst, int oy, int ox) {
+            float sc = 1f / (T * T);
+            for (int y = 0; y < T; y++) {
+                int yy = oy + y;
+                if (yy < 0 || yy >= H2) continue;
+                for (int x = 0; x < T; x++) {
+                    int xx = ox + x;
+                    if (xx >= 0 && xx < W2) dst[yy * W2 + xx] += re[y * T + x] * sc;
+                }
+            }
+        }
+
+        static float bil(float[] p, int w, int h, float y, float x) {
+            y = Math.max(0, Math.min(h - 1.001f, y));
+            x = Math.max(0, Math.min(w - 1.001f, x));
+            int iy = (int) y, ix = (int) x;
+            float ay = y - iy, ax = x - ix;
+            int i = iy * w + ix;
+            return (1 - ay) * ((1 - ax) * p[i] + ax * p[i + 1]) + ay * ((1 - ax) * p[i + w] + ax * p[i + w + 1]);
+        }
+
+        /**
+         * Shift (dy, dx, quads) of every merge tile: the alignment's shift at the tile centre, refined
+         * by two Lucas-Kanade steps on the blurred green (frame(q + s) ~ reference(q)).
+         */
+        float[][] tileShifts(float[] g, int[][][] sh, float rk) {
+            float[] fy = new float[ny * nx], fx = new float[ny * nx];
+            float[] gb = FM_SUB && g != null ? gauss(g, W2, H2, 1f) : null;
+            double[] ds = new double[ny];
+            int[] dn = new int[ny];
+            IntStream.range(0, ny).parallel().forEach(ty -> {
+                for (int tx = 0; tx < nx; tx++) {
+                    int cy = Math.max(0, Math.min(H2 - 1, ty * S)), cx = Math.max(0, Math.min(W2 - 1, tx * S));
+                    float sy = shiftF(sh, cy, cx, 0), sx = shiftF(sh, cy, cx, 1);
+                    if (gb != null) {
+                        float dy0 = 0, dx0 = 0;
+                        boolean ok = true;
+                        for (int it = 0; it < 2 && ok; it++) {
+                            double a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0;
+                            for (int y = cy - FM_LK_R; y <= cy + FM_LK_R; y += 1) {
+                                if (y < 1 || y >= H2 - 1) continue;
+                                for (int x = cx - FM_LK_R; x <= cx + FM_LK_R; x++) {
+                                    if (x < 1 || x >= W2 - 1) continue;
+                                    float py = y + sy + dy0, px = x + sx + dx0;
+                                    float f = bil(gb, W2, H2, py, px) / rk;
+                                    float gy = (bil(gb, W2, H2, py + 1, px) - bil(gb, W2, H2, py - 1, px)) / (2 * rk);
+                                    float gx = (bil(gb, W2, H2, py, px + 1) - bil(gb, W2, H2, py, px - 1)) / (2 * rk);
+                                    float e = refGb[y * W2 + x] - f;
+                                    a11 += gy * gy; a12 += gy * gx; a22 += gx * gx;
+                                    b1 += gy * e; b2 += gx * e;
+                                }
+                            }
+                            double det = a11 * a22 - a12 * a12, tr = a11 + a22;
+                            // weak or one-directional structure: no refinement (noise would move it)
+                            double lmin = tr / 2 - Math.sqrt(Math.max(0, tr * tr / 4 - det));
+                            double nv = var(Math.max(0, refGb[cy * W2 + cx])) / 2;   // gradient noise ~
+                            // (blurred noise: gradient variance ~0.02 var per pixel; 4x that over the window)
+                            if (det <= 0 || lmin < 0.08 * nv * (2 * FM_LK_R + 1) * (2 * FM_LK_R + 1)) { ok = false; break; }
+                            dy0 += (float) ((a22 * b1 - a12 * b2) / det);
+                            dx0 += (float) ((a11 * b2 - a12 * b1) / det);
+                            if (Math.abs(dy0) > 1.5f || Math.abs(dx0) > 1.5f) { ok = false; break; }
+                        }
+                        if (ok) {
+                            sy += dy0;
+                            sx += dx0;
+                            ds[ty] += Math.hypot(dy0, dx0);
+                            dn[ty]++;
+                        }
+                    }
+                    fy[ty * nx + tx] = sy;
+                    fx[ty * nx + tx] = sx;
+                }
+            });
+            for (int i = 0; i < ny; i++) { subSum += ds[i]; subN += dn[i]; }
+            return new float[][]{fy, fx};
+        }
+
+        /** Merges one aligned frame; returns its mean use (1 - A, 1 = fully averaged). */
+        double addFrame(Raw r, float[] g, int[][][] sh, float rk) {
+            double[] use = new double[ny * 4];
+            final float[][] ts = FM_SUB ? tileShifts(g, sh, rk) : null;
+            for (int d = 0; d < 4; d++) {
+                final int dd = d;
+                final float bk = black[d];
+                final float[] fp = new float[W2 * H2];    // this Bayer position: unshifted (sub) or aligned
+                IntStream.range(0, H2).parallel().forEach(qy -> {
+                    for (int qx = 0; qx < W2; qx++) {
+                        if (ts != null) {
+                            fp[qy * W2 + qx] = (r.get(2 * qy + dd / 2, 2 * qx + dd % 2) - bk) / rk;
+                            continue;
+                        }
+                        float fy = Math.max(0, Math.min(H2 - 1.001f, qy + shiftF(sh, qy, qx, 0)));
+                        float fx = Math.max(0, Math.min(W2 - 1.001f, qx + shiftF(sh, qy, qx, 1)));
+                        int sy = (int) fy, sx = (int) fx;
+                        float ay = fy - sy, ax = fx - sx;
+                        int yy = 2 * sy + dd / 2, xx = 2 * sx + dd % 2;
+                        float v = (1 - ay) * ((1 - ax) * r.get(yy, xx) + ax * r.get(yy, xx + 2))
+                                + ay * ((1 - ax) * r.get(yy + 2, xx) + ax * r.get(yy + 2, xx + 2));
+                        fp[qy * W2 + qx] = (v - bk) / rk;
+                    }
+                });
+                final float[] rp = ref[d], dst = sum[d], tm = tMean[d], sa = sumA[d], sb = sumB[d];
+                for (int par = 0; par < 2; par++) {      // even / odd tile rows: no overlap inside a pass
+                    final int pp = par;
+                    IntStream.range(0, (ny + 1 - pp) / 2).parallel().forEach(h -> {
+                        int ty = 2 * h + pp;
+                        float[] ar = new float[T * T], ai = new float[T * T], br = new float[T * T], bi = new float[T * T];
+                        double u = 0;
+                        for (int tx = 0; tx < nx; tx++) {
+                            int oy = ty * S - S, ox = tx * S - S, ti = ty * nx + tx;
+                            load(rp, oy, ox, ar, ai);
+                            float fy = 0, fx = 0;
+                            if (ts != null) {
+                                float sy = ts[0][ti], sx = ts[1][ti];
+                                int iy = Math.round(sy), ix = Math.round(sx);
+                                fy = sy - iy;
+                                fx = sx - ix;
+                                load(fp, oy + iy, ox + ix, br, bi);
+                            } else {
+                                load(fp, oy, ox, br, bi);
+                            }
+                            fft2(ar, ai, false);
+                            fft2(br, bi, false);
+                            if (fy != 0 || fx != 0) {             // the fraction: exact shift (phase ramp)
+                                for (int v = 0; v < T; v++) {
+                                    int kv = v <= T / 2 ? v : v - T;
+                                    for (int w = 0; w < T; w++) {
+                                        int kw = w <= T / 2 ? w : w - T;
+                                        if (2 * Math.abs(kv) == T || 2 * Math.abs(kw) == T) continue;
+                                        double ph = 2 * Math.PI * (kv * fy + kw * fx) / T;
+                                        float c = (float) Math.cos(ph), sn2 = (float) Math.sin(ph);
+                                        int i = v * T + w;
+                                        float xr = br[i] * c - bi[i] * sn2, xi = br[i] * sn2 + bi[i] * c;
+                                        br[i] = xr;
+                                        bi[i] = xi;
+                                    }
+                                }
+                            }
+                            double cv = FM_C * var(tm[ti]) * w2;
+                            double ma = 0, mb = 0;
+                            for (int i = 0; i < T * T; i++) {
+                                float dr = ar[i] - br[i], di = ai[i] - bi[i];
+                                double d2 = dr * dr + di * di;
+                                float a = (float) (d2 / (d2 + cv + 1e-12));
+                                br[i] += a * dr;
+                                bi[i] += a * di;
+                                ma += a;
+                                mb += (1 - a) * (1 - a);
+                            }
+                            ma /= T * T;
+                            mb /= T * T;
+                            if (FM_DBG != null && dd == 1 && ty == FM_DBG[0] && tx == FM_DBG[1])
+                                System.out.printf(java.util.Locale.US, "FMDBG mean %.2f var %.2f cv %.1f meanA %.3f  shift %.2f,%.2f%n",
+                                        tm[ti], var(tm[ti]), cv, ma, fy, fx);
+                            sa[ti] += (float) ma;
+                            sb[ti] += (float) mb;
+                            u += 1 - ma;
+                            fft2(br, bi, true);
+                            addBack(br, dst, oy, ox);
+                        }
+                        use[ty * 4 + dd] = u / nx;
+                    });
+                }
+            }
+            n++;
+            double s = 0;
+            for (double v : use) s += v;
+            return s / use.length;
+        }
+
+        /** Mean merged result into acc (black added); effective frame count into wsum (half res). */
+        void finish(float[] acc, float[] wsum) {
+            Arrays.fill(wsum, 0f);
+            for (int d = 0; d < 4; d++) {
+                final int dd = d;
+                final float bk = black[d];
+                final float[] p = sum[d];
+                IntStream.range(0, H2).parallel().forEach(qy -> {
+                    for (int qx = 0; qx < W2; qx++) acc[(2 * qy + dd / 2) * W + 2 * qx + dd % 2] = p[qy * W2 + qx] / n + bk;
+                });
+                sum[d] = ref[d] = null;
+                // effective frame count per tile, spread with the window (sum of windows = 1)
+                final float[] sa = sumA[d], sb = sumB[d];
+                for (int par = 0; par < 2; par++) {
+                    final int pp = par;
+                    IntStream.range(0, (ny + 1 - pp) / 2).parallel().forEach(h -> {
+                        int ty = 2 * h + pp;
+                        for (int tx = 0; tx < nx; tx++) {
+                            int ti = ty * nx + tx, oy = ty * S - S, ox = tx * S - S;
+                            double f = ((1 + sa[ti]) * (1 + sa[ti]) + sb[ti]) / ((double) n * n);
+                            float ne = (float) (0.25 / f);
+                            for (int y = 0; y < T; y++) {
+                                int yy = oy + y;
+                                if (yy < 0 || yy >= H2) continue;
+                                for (int x = 0; x < T; x++) {
+                                    int xx = ox + x;
+                                    if (xx >= 0 && xx < W2) wsum[yy * W2 + xx] += ne * win[y * T + x];
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+
+        /** Wiener shrink of the merged Bayer data, same tiles; returns the number of tiles changed. */
+        int wiener(float[] acc) {
+            int[] cnt = new int[ny];
+            for (int d = 0; d < 4; d++) {
+                final int dd = d;
+                final float bk = black[d];
+                float[] p = new float[W2 * H2], out = new float[W2 * H2];
+                IntStream.range(0, H2).parallel().forEach(qy -> {
+                    for (int qx = 0; qx < W2; qx++) p[qy * W2 + qx] = acc[(2 * qy + dd / 2) * W + 2 * qx + dd % 2] - bk;
+                });
+                final float[] sa = sumA[d], sb = sumB[d];
+                final float[] fw = new float[T * T];          // frequency-dependent strength
+                for (int y = 0; y < T; y++)
+                    for (int x = 0; x < T; x++) {
+                        int fy = y <= T / 2 ? y : y - T, fx = x <= T / 2 ? x : x - T;
+                        double rr = Math.min(1, Math.sqrt(fy * fy + fx * fx) / (T / 2.0));
+                        fw[y * T + x] = (float) (FM_S * (FM_LO + (1 - FM_LO) * rr));
+                    }
+                for (int par = 0; par < 2; par++) {
+                    final int pp = par;
+                    IntStream.range(0, (ny + 1 - pp) / 2).parallel().forEach(h -> {
+                        int ty = 2 * h + pp;
+                        float[] re = new float[T * T], im = new float[T * T];
+                        for (int tx = 0; tx < nx; tx++) {
+                            int ti = ty * nx + tx, oy = ty * S - S, ox = tx * S - S;
+                            load(p, oy, ox, re, im);
+                            fft2(re, im, false);
+                            double f = ((1 + sa[ti]) * (1 + sa[ti]) + sb[ti]) / ((double) n * n);
+                            double v = var(re[0] / wsum1) * w2 * f;
+                            for (int i = 1; i < T * T; i++) {
+                                double p2 = re[i] * re[i] + im[i] * im[i];
+                                float g = (float) (p2 / (p2 + fw[i] * v + 1e-12));
+                                re[i] *= g;
+                                im[i] *= g;
+                            }
+                            fft2(re, im, true);
+                            addBack(re, out, oy, ox);
+                            cnt[ty]++;
+                        }
+                    });
+                }
+                IntStream.range(0, H2).parallel().forEach(qy -> {
+                    for (int qx = 0; qx < W2; qx++) acc[(2 * qy + dd / 2) * W + 2 * qx + dd % 2] = out[qy * W2 + qx] + bk;
+                });
+            }
+            int s = 0;
+            for (int c : cnt) s += c;
+            return s;
+        }
+    }
+
+    // ---- #63: sub-pixel alignment in the existing merge (bench switch -DsubAlign, CPU path). The tile
+    // shifts are refined on a finer grid (SUB_S quads) by Lucas-Kanade steps on the blurred green; every
+    // sampler of the frame then uses that field (shiftF), the accumulation samples with a Catmull-Rom
+    // cubic (clamped to the 2x2 neighbours: no ringing at bright edges) instead of bilinear (blur).
+    static final boolean SUB_ALIGN = Boolean.getBoolean("subAlign");
+    // dev08 (#159 handheld night): the long frames are aligned to the FIRST long frame (not chained to the previous:
+    // rounding errors added up over 11 frames); CPU and GPU. Bench: -DlongRefOff=true = the old chain.
+    // Bench only (off): -DlongRefSub=true also refines them to sub-pixel against it (the 1/31 s reference is noise)
+    static final boolean LONG_REF = !Boolean.getBoolean("longRefOff");
+    static final boolean LONG_REF_SUB = Boolean.getBoolean("longRefSub");
+
+    /** g (half res) sampled at q + sh(q) (whole quads, tile field): the frame in the reference geometry. */
+    private float[] warpInt(float[] g, int[][][] sh) {
+        float[] o = new float[g.length];
+        IntStream.range(0, H2).parallel().forEach(y -> {
+            for (int x = 0; x < W2; x++) {
+                int yy = Math.max(0, Math.min(H2 - 1, Math.round(y + shiftF(sh, y, x, 0))));
+                int xx = Math.max(0, Math.min(W2 - 1, Math.round(x + shiftF(sh, y, x, 1))));
+                o[y * W2 + x] = g[yy * W2 + xx];
+            }
+        });
+        return o;
+    }
+    static final boolean SUB_CUBIC = !Boolean.getBoolean("subNoCubic");
+    static final boolean SUB_CLAMP = !Boolean.getBoolean("subNoClamp");
+    static final int SUB_S = Integer.getInteger("subStep", 16);
+    static final int SUB_R = Integer.getInteger("subR", 12);
+    private int[][][] subSh;
+    private float[][] subGrid;
+    private int subGy, subGx;
+
+    /** Refined shift field (quads) of a frame: [0] = dy, [1] = dx on the SUB_S grid; mean |refinement| into stat. */
+    private float[][] refineShifts(float[] gb, float[] refGb, int[][][] sh, float rk, double nS, double nO, double[] stat) {
+        final int gy = (H2 - 1) / SUB_S + 2, gx = (W2 - 1) / SUB_S + 2;
+        final double R = white - (black[0] + black[1] + black[2] + black[3]) / 4.0;
+        float[] dy = new float[gy * gx], dx = new float[gy * gx];
+        final boolean[] ok0 = new boolean[gy * gx];
+        float[] by = new float[gy * gx], bx = new float[gy * gx];
+        IntStream.range(0, gy).parallel().forEach(i -> {
+            for (int j = 0; j < gx; j++) {
+                int o = i * gx + j;
+                int cy = Math.min(H2 - 1, i * SUB_S), cx = Math.min(W2 - 1, j * SUB_S);
+                float sy = shiftF(sh, cy, cx, 0), sx = shiftF(sh, cy, cx, 1);
+                by[o] = sy;
+                bx[o] = sx;
+                float d0 = 0, d1 = 0;
+                boolean good = true;
+                for (int it = 0; it < 2 && good; it++) {
+                    double a11 = 0, a12 = 0, a22 = 0, b1 = 0, b2 = 0;
+                    for (int y = Math.max(1, cy - SUB_R); y <= Math.min(H2 - 2, cy + SUB_R); y++)
+                        for (int x = Math.max(1, cx - SUB_R); x <= Math.min(W2 - 2, cx + SUB_R); x++) {
+                            float py = y + sy + d0, px = x + sx + d1;
+                            float f = FreqMerge.bil(gb, W2, H2, py, px) / rk;
+                            float gyv = (FreqMerge.bil(gb, W2, H2, py + 1, px) - FreqMerge.bil(gb, W2, H2, py - 1, px)) / (2 * rk);
+                            float gxv = (FreqMerge.bil(gb, W2, H2, py, px + 1) - FreqMerge.bil(gb, W2, H2, py, px - 1)) / (2 * rk);
+                            float e = refGb[y * W2 + x] - f;
+                            a11 += gyv * gyv; a12 += gyv * gxv; a22 += gxv * gxv;
+                            b1 += gyv * e; b2 += gxv * e;
+                        }
+                    double det = a11 * a22 - a12 * a12, tr = a11 + a22;
+                    double lmin = tr / 2 - Math.sqrt(Math.max(0, tr * tr / 4 - det));
+                    double nv = (nS * Math.max(0, refGb[cy * W2 + cx]) / R + nO) * R * R / 2;
+                    // weak / one-directional structure: no refinement (noise would move it)
+                    if (det <= 0 || lmin < 0.08 * nv * (2 * SUB_R + 1) * (2 * SUB_R + 1)) { good = false; break; }
+                    d0 += (float) ((a22 * b1 - a12 * b2) / det);
+                    d1 += (float) ((a11 * b2 - a12 * b1) / det);
+                    if (Math.abs(d0) > 1.5f || Math.abs(d1) > 1.5f) good = false;
+                }
+                if (good) { dy[o] = d0; dx[o] = d1; ok0[o] = true; }
+            }
+        });
+        // grid points without a refinement: the mean of refined neighbours (a few passes), else 0
+        boolean[] ok = ok0;
+        for (int pass = 0; pass < 4; pass++) {
+            boolean[] ok2 = ok.clone();
+            for (int i = 0; i < gy; i++)
+                for (int j = 0; j < gx; j++) {
+                    int o = i * gx + j;
+                    if (ok[o]) continue;
+                    float sy = 0, sx = 0; int c = 0;
+                    for (int a = -1; a <= 1; a++)
+                        for (int b = -1; b <= 1; b++) {
+                            int ii = i + a, jj = j + b;
+                            if (ii < 0 || jj < 0 || ii >= gy || jj >= gx || !ok[ii * gx + jj]) continue;
+                            sy += dy[ii * gx + jj]; sx += dx[ii * gx + jj]; c++;
+                        }
+                    if (c >= 2) { dy[o] = sy / c; dx[o] = sx / c; ok2[o] = true; }
+                }
+            ok = ok2;
+        }
+        double s = 0; int c = 0;
+        for (int o = 0; o < dy.length; o++) {
+            if (ok[o]) { s += Math.hypot(dy[o], dx[o]); c++; }
+            else { dy[o] = 0; dx[o] = 0; }
+            dy[o] += by[o];
+            dx[o] += bx[o];
+        }
+        stat[0] = c > 0 ? s / c : 0;
+        stat[1] = (double) c / dy.length;
+        subGy = gy;
+        subGx = gx;
+        return new float[][]{dy, dx};
+    }
+
+    /** Catmull-Rom weights at fraction t (taps -1, 0, 1, 2). */
+    private static void crW(float t, float[] w) {
+        float t2 = t * t, t3 = t2 * t;
+        w[0] = (-t3 + 2 * t2 - t) / 2;
+        w[1] = (3 * t3 - 5 * t2 + 2) / 2;
+        w[2] = (-3 * t3 + 4 * t2 + t) / 2;
+        w[3] = (t3 - t2) / 2;
+    }
+
     /** Shift at a quad, bilinear between the tile centres (sub-pixel, no jumps at tile borders). */
     private float shiftF(int[][][] sh, int qy, int qx, int k) {
+        if (sh == subSh && subGrid != null) {             // #63: the refined sub-pixel field of this frame
+            float fy = Math.max(0, Math.min(subGy - 1.001f, (float) qy / SUB_S));
+            float fx = Math.max(0, Math.min(subGx - 1.001f, (float) qx / SUB_S));
+            int i = (int) fy, j = (int) fx;
+            float a = fy - i, b = fx - j;
+            float[] f = subGrid[k];
+            int o = i * subGx + j;
+            return (f[o] * (1 - b) + f[o + 1] * b) * (1 - a) + (f[o + subGx] * (1 - b) + f[o + subGx + 1] * b) * a;
+        }
         int ty = sh.length, tx = sh[0].length;
         float fy = Math.max(0, Math.min(ty - 1.001f, (qy + 0.5f) / TILE - 0.5f));
         float fx = Math.max(0, Math.min(tx - 1.001f, (qx + 0.5f) / TILE - 0.5f));
@@ -2835,12 +5555,17 @@ final class MergeCore {
     }
 
     private static float bilinear(float[] a, int w, int h, float fx, float fy) {
+        return bilinearAt(a, 0, w, h, fx, fy);
+    }
+
+    /** bilinear of the w x h plane starting at off */
+    private static float bilinearAt(float[] a, int off, int w, int h, float fx, float fy) {
         fx = Math.max(0, Math.min(w - 1.001f, fx));
         fy = Math.max(0, Math.min(h - 1.001f, fy));
         int x0 = (int) fx, y0 = (int) fy;
         float ax = fx - x0, ay = fy - y0;
-        return (a[y0 * w + x0] * (1 - ax) + a[y0 * w + x0 + 1] * ax) * (1 - ay)
-                + (a[(y0 + 1) * w + x0] * (1 - ax) + a[(y0 + 1) * w + x0 + 1] * ax) * ay;
+        return (a[off + y0 * w + x0] * (1 - ax) + a[off + y0 * w + x0 + 1] * ax) * (1 - ay)
+                + (a[off + (y0 + 1) * w + x0] * (1 - ax) + a[off + (y0 + 1) * w + x0 + 1] * ax) * ay;
     }
 
     /** Bayer value with mirrored borders. */
@@ -2958,6 +5683,144 @@ final class MergeCore {
     static final float[] SHARP_AMOUNTS = {0f, 0.4f, 0.7f, 1.0f};
     static final int SHARP_DEFAULT = 2;
     static volatile int sharpLevel = Integer.getInteger("sharp", SHARP_DEFAULT);   // bench: -Dsharp=0..3
+    // V0.205 dev05 user setting "Light colour" (astro only, master, sent to all cameras): White = the old
+    // neutral white cores, Soft / Full = clipped light cores take the colour of their glow (lights bench
+    // data/lights_bench_0026, 2026-12-12: no rings or broken trails, unlike merging the short frames)
+    static final String[] LIGHT_NAMES = {"White", "Soft", "Full"};
+    static final float[] LIGHT_SAT = {0f, 0.6f, 1.0f};      // how much of the glow's colour the core keeps
+    static final float[] LIGHT_WHITEN = {0f, 0.7f, 0.45f};  // whiter towards the centre of a large core
+    static final int LIGHT_DEFAULT = 1;
+    static volatile int lightColour = Integer.getInteger("lightColour", LIGHT_DEFAULT);   // bench: -DlightColour=0..2
+
+    /**
+     * Astro light colour (V0.205 dev05): the clipped cores of lights (quads whose dilated clip level
+     * cd >= 0.95) get the colour of the glow around them - a ring of unclipped quads, weighted by
+     * brightness, spread inwards by normalised blurs of growing size - whiter towards the centre of a
+     * large core. Result: lightTint, the target colour of the neutral-white step (m is only read).
+     */
+    private String lightRecon(float[] m, float[] cd) {
+        long t0 = now();
+        int lev = Math.max(0, Math.min(LIGHT_NAMES.length - 1, lightColour));
+        final int n = W2 * H2;
+        int sr = 0, sb = 0, sg1 = -1, sg2 = -1;
+        for (int d = 0; d < 4; d++) {
+            if (color[d] == 0) sr = d;
+            else if (color[d] == 2) sb = d;
+            else if (sg1 < 0) sg1 = d;
+            else sg2 = d;
+        }
+        final int fr = sr, fb = sb, fg1 = sg1, fg2 = sg2 < 0 ? sg1 : sg2;
+        final float[] cr = new float[n], cg = new float[n], cb = new float[n], w = new float[n];
+        final boolean[] core = new boolean[n];
+        int[] cnt = new int[1];
+        for (int i = 0; i < n; i++) if (cd[i] >= 0.95f) { core[i] = true; cnt[0]++; }
+        if (cnt[0] == 0) return ", light colour " + LIGHT_NAMES[lev] + " (no clipped lights)";
+        // ring: up to 2 quads around the cores, not clipped; colour = WB'd rgb / mean, weight = brightness
+        float[] cf = new float[n];
+        for (int i = 0; i < n; i++) cf[i] = core[i] ? 1f : 0f;
+        final float[] near = localMax(cf, W2, H2, 2);
+        IntStream.range(0, H2).parallel().forEach(qy -> {
+            for (int qx = 0; qx < W2; qx++) {
+                int i = qy * W2 + qx;
+                if (core[i] || near[i] == 0) continue;
+                int b0 = 2 * qy * W + 2 * qx;
+                float r = qv(m, b0, fr) * gain[fr], b = qv(m, b0, fb) * gain[fb];
+                float g = 0.5f * (qv(m, b0, fg1) * gain[fg1] + qv(m, b0, fg2) * gain[fg2]);
+                float y = (r + g + b) / 3f;
+                if (y <= 1e-4f) continue;
+                cr[i] = r;                   // colour (r / y) x weight (y)
+                cg[i] = g;
+                cb[i] = b;
+                w[i] = y;
+            }
+        });
+        // fill: normalised blurs of growing size, each quad from the smallest one that reaches it
+        final float[] fr2 = new float[n], fg2a = new float[n], fb2 = new float[n];
+        final boolean[] have = new boolean[n];
+        // where the neutral-white step acts (clipQ > CLIP_DESAT): the colour is needed there
+        final boolean[] need = new boolean[n];
+        for (int i = 0; i < n; i++) need[i] = clipQ[i] > CLIP_DESAT;
+        for (float sg : new float[]{1, 2, 4, 8, 16}) {
+            float[] nw = gauss(w, W2, H2, sg), nr = gauss(cr, W2, H2, sg), ng = gauss(cg, W2, H2, sg), nb = gauss(cb, W2, H2, sg);
+            boolean left = false;
+            for (int i = 0; i < n; i++) {
+                if (!need[i] || have[i]) continue;
+                if (nw[i] > 1e-6f) {
+                    fr2[i] = nr[i] / nw[i];
+                    fg2a[i] = ng[i] / nw[i];
+                    fb2[i] = nb[i] / nw[i];
+                    have[i] = true;
+                } else left = true;
+            }
+            if (!left) break;
+        }
+        // distance into the core (quads, chamfer) for the whitening towards the centre
+        final float[] dist = gauss(chamfer(core, W2, H2), W2, H2, 1f);
+        final float sat = LIGHT_SAT[lev], whiten = LIGHT_WHITEN[lev];
+        // the tint: the glow's colour after the colour matrix, brightest channel 1 (neutral = 1, 1, 1);
+        // the neutral-white step goes to this colour instead of white (CPU + GPU render, same weight -
+        // a tint in the raw data gave a bright jagged rim round a greyer core, bench dev05)
+        final float[] t = new float[3 * n];
+        final float[] cm = ccm.clone();
+        IntStream.range(0, H2).parallel().forEach(qy -> {
+            for (int qx = 0; qx < W2; qx++) {
+                int i = qy * W2 + qx;
+                float r = 1, g = 1, b = 1;
+                if (have[i]) {
+                    float dpx = 2 * dist[i], rmp = dpx / (dpx + 3f), s = sat * (1 - whiten * rmp);
+                    float r0 = fr2[i], g0 = fg2a[i], b0 = fb2[i];
+                    r = Math.max(0, cm[0] * r0 + cm[1] * g0 + cm[2] * b0);
+                    g = Math.max(0, cm[3] * r0 + cm[4] * g0 + cm[5] * b0);
+                    b = Math.max(0, cm[6] * r0 + cm[7] * g0 + cm[8] * b0);
+                    float mx = Math.max(1e-6f, Math.max(r, Math.max(g, b)));
+                    r = 1 + s * (r / mx - 1);
+                    g = 1 + s * (g / mx - 1);
+                    b = 1 + s * (b / mx - 1);
+                }
+                t[i] = r;
+                t[n + i] = g;
+                t[2 * n + i] = b;
+            }
+        });
+        lightTint = t;
+        return String.format(java.util.Locale.US, ", light colour %s (%d clipped quads, %d ms)", LIGHT_NAMES[lev], cnt[0], now() - t0);
+    }
+
+    /** normalised level of Bayer site d of the quad starting at b0 */
+    private float qv(float[] m, int b0, int d) {
+        return (m[b0 + (d / 2) * W + d % 2] - black[d]) / (white - black[d]);
+    }
+
+    /** distance (in quads) from each inside quad to the nearest outside quad, 3-4 chamfer / 3 */
+    private static float[] chamfer(boolean[] in, int w, int h) {
+        float[] d = new float[w * h];
+        final float BIG = 1e9f;
+        for (int i = 0; i < d.length; i++) d[i] = in[i] ? BIG : 0;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                int i = y * w + x;
+                if (d[i] == 0) continue;
+                float v = d[i];
+                v = Math.min(v, x > 0 ? d[i - 1] + 3 : 3);
+                v = Math.min(v, y > 0 ? d[i - w] + 3 : 3);
+                v = Math.min(v, x > 0 && y > 0 ? d[i - w - 1] + 4 : 4);
+                v = Math.min(v, x < w - 1 && y > 0 ? d[i - w + 1] + 4 : 4);
+                d[i] = v;
+            }
+        for (int y = h - 1; y >= 0; y--)
+            for (int x = w - 1; x >= 0; x--) {
+                int i = y * w + x;
+                if (d[i] == 0) continue;
+                float v = d[i];
+                v = Math.min(v, x < w - 1 ? d[i + 1] + 3 : 3);
+                v = Math.min(v, y < h - 1 ? d[i + w] + 3 : 3);
+                v = Math.min(v, x < w - 1 && y < h - 1 ? d[i + w + 1] + 4 : 4);
+                v = Math.min(v, x > 0 && y < h - 1 ? d[i + w - 1] + 4 : 4);
+                d[i] = v;
+            }
+        for (int i = 0; i < d.length; i++) d[i] /= 3f;
+        return d;
+    }
     // user setting "Local contrast" (2026-11-17, like Google's clarity; edge-aware, no halos - bench
     // data/local_contrast_20261117): Off / Low / Normal / Strong, never in astro
     static final String[] CLARITY_NAMES = {"Off", "Low", "Normal", "Strong"};
@@ -2968,7 +5831,244 @@ final class MergeCore {
     static final float SHARP_MARGIN = 3f;         // levels beyond the neighbours' range allowed
     static final boolean OLD_SHARP = Boolean.getBoolean("oldSharp");   // bench switch
 
-    private static void sharpen(int[] px, int w, int h, float amount) {
+    // #63 lens-correcting sharpening (bench -DlensSharp): 3 luminance bands (differences of Gaussians
+    // 0.6 / 1.2 / 2.4 px), gains fitted to the frequency curve that brings our daylight #89 to Google's
+    // (x1.5 at 0.09, x3.1 at 0.16, x6 at 0.25 cycles/px); per band a soft coring at LS_CK x the band's
+    // share of the local noise (step 2 noise map): detail clearly above the noise gets the full boost,
+    // noise gets almost none; at high noise the whole boost is reduced (LS_N0, LS_N1). The result stays
+    // within the 3x3 neighbours' range + LS_MARGIN levels (halos).
+    static final boolean LENS_SHARP = Boolean.parseBoolean(System.getProperty("lensSharp", "true"));   // V0.203 dev16
+    private boolean lensDo;
+    private N8 lensNl;
+    private float lensAmt;
+    static final float LS_K = Float.parseFloat(System.getProperty("lsK", "0.7"));
+    static final float[] LS_SIG = {0.6f, 1.2f, 2.4f};
+    static final float[] LS_GAIN = {Float.parseFloat(System.getProperty("lsA1", "2.08")),
+            Float.parseFloat(System.getProperty("lsA2", "8.95")), Float.parseFloat(System.getProperty("lsA3", "-2.6"))};
+    static final float[] LS_BN = {0.603f, 0.349f, 0.158f};        // white-noise std of each band / image noise
+    static final float LS_CK = Float.parseFloat(System.getProperty("lsCk", "2.5"));
+    static final float LS_N0 = Float.parseFloat(System.getProperty("lsN0", "1"));   // noise (levels): full boost below
+    static final float LS_N1 = Float.parseFloat(System.getProperty("lsN1", "4"));   // ... reduced to LS_NMIN above
+    static final float LS_NMIN = Float.parseFloat(System.getProperty("lsNmin", "0.25"));
+    static final float LS_MARGIN = Float.parseFloat(System.getProperty("lsMargin", "20"));
+    static final float LS_NDEF = 0.8f;                                // noise when there is no noise map
+    static final boolean LS_HALO = Boolean.parseBoolean(System.getProperty("lsHalo", "true"));   // #123 halo limiter (V0.207 dev02 default)
+    static final int LS_HR = Integer.getInteger("lsHr", 3);
+    static final float LS_HC = Float.parseFloat(System.getProperty("lsHc", "12"));
+    static final float LS_HMIN = Float.parseFloat(System.getProperty("lsHmin", "2"));
+
+    // LENS DISTORTION (V0.204 dev03, 2026-12-12): the preview / camera JPEG / video are corrected by the camera,
+    // the RAW is not - HDR+ of the ultra-wide was barrel-shaped (7a #109 vs JPEG #110: 79 px in the 16:9 corners;
+    // the phone's LENS_DISTORTION predicts 67 px). Android's model (normalised by the intrinsic calibration):
+    // corrected = distorted * (1 + k1 r^2 + k2 r^4 + k3 r^6) + tangential (k4, k5). Each output pixel (corrected
+    // position) takes the colour at its distorted position (inverted iteratively, bilinear). Barrel: the source
+    // lies nearer the centre -> no empty borders, the far corners' outermost content is cut (as the camera's JPEG).
+    // In bands with a ring of source rows (no second full-size image). Bench -DnoUndistort: off.
+    static final boolean UNDISTORT = !Boolean.getBoolean("noUndistort");
+    static final int UD_BAND = 64;
+
+    /** Source x, y (crop pixels) of output pixel (u, v); xy = out. */
+    private void udSource(double u, double v, int cx, int cy, double[] xy) {
+        float[] d = lensDist, k = lensIntr;
+        int ox = preCorr != null ? preCorr[0] : 0, oy = preCorr != null ? preCorr[1] : 0;
+        double fx = k[0], fy = k[1], ccx = k[2], ccy = k[3], sk = k[4];
+        double X = u + cx + 0.5 - ox, Y = v + cy + 0.5 - oy;        // pre-correction array pixels (centres)
+        double yc = (Y - ccy) / fy, xc = (X - ccx - sk * yc) / fx;
+        double xd = xc, yd = yc;
+        for (int it = 0; it < 6; it++) {
+            double r2 = xd * xd + yd * yd;
+            double f = 1 + d[0] * r2 + d[1] * r2 * r2 + d[2] * r2 * r2 * r2;
+            double tx = d[3] * 2 * xd * yd + d[4] * (r2 + 2 * xd * xd);
+            double ty = d[4] * 2 * xd * yd + d[3] * (r2 + 2 * yd * yd);
+            xd = (xc - tx) / f;
+            yd = (yc - ty) / f;
+        }
+        xy[0] = xd * fx + sk * yd + ccx - 0.5 + ox - cx;
+        xy[1] = yd * fy + ccy - 0.5 + oy - cy;
+    }
+
+    private String undistort(int[] px, int cx, int cy, int cw, int ch) {
+        if (!UNDISTORT) return ", distortion: off (bench)";
+        // dev03a (Pixel 4 #143: the bar's slight pincushion -8 px became -19 px with the camera's values)
+        if (Boolean.FALSE.equals(camCorrects)) return ", distortion: the camera doesn't correct it (values not used)";
+        if (Boolean.FALSE.equals(lensWide)) return ", distortion: not corrected for this lens (main / telephoto)";
+        if (lensDist == null || lensIntr == null || lensDist.length < 5 || lensIntr.length < 5
+                || lensIntr[0] <= 0 || lensIntr[1] <= 0) return ", distortion: no lens data";
+        double sum = 0;
+        for (float v : lensDist) sum += Math.abs(v);
+        if (sum < 1e-6) return ", distortion: none (zero coefficients)";
+        long t0 = now();
+        // largest shift (border + coarse grid) -> the ring of source rows needed around each band
+        double[] xy = new double[2];
+        double maxDy = 0, maxD = 0;
+        for (int j = 0; j <= 32; j++) {
+            for (int i = 0; i <= 32; i++) {
+                double u = (cw - 1) * i / 32.0, v = (ch - 1) * j / 32.0;
+                udSource(u, v, cx, cy, xy);
+                maxDy = Math.max(maxDy, Math.abs(xy[1] - v));
+                maxD = Math.max(maxD, Math.hypot(xy[0] - u, xy[1] - v));
+            }
+        }
+        if (maxD < 0.3) return String.format(java.util.Locale.US, ", distortion: < 0.3 px (skipped)");
+        if (maxDy > 600) return String.format(java.util.Locale.US, ", distortion: shift %.0f px - implausible, skipped", maxD);
+        final int S = (int) Math.ceil(maxDy) + 2;
+        final int ringRows = UD_BAND + 2 * S + 2;
+        final int[] ring = new int[ringRows * cw];          // source row r at ring slot r % ringRows
+        final int[] band = new int[UD_BAND * cw];
+        int copied = 0;                                     // source rows [0, copied) are in the ring
+        for (int v0 = 0; v0 < ch; v0 += UD_BAND) {
+            final int vb = v0, nb = Math.min(UD_BAND, ch - v0);
+            int need = Math.min(ch, v0 + nb + S + 1);
+            for (; copied < need; copied++) System.arraycopy(px, copied * cw, ring, (copied % ringRows) * cw, cw);
+            final int lo = Math.max(0, v0 - S - 1), hi = need - 1;    // rows usable from the ring
+            IntStream.range(0, nb).parallel().forEach(r -> {
+                double[] q = new double[2];
+                int v = vb + r;
+                for (int u = 0; u < cw; u++) {
+                    udSource(u, v, cx, cy, q);
+                    double sx = Math.max(0, Math.min(cw - 1.001, q[0]));
+                    double sy = Math.max(lo, Math.min(hi - 0.001, q[1]));
+                    int x0 = (int) sx, y0 = (int) sy;
+                    int x1 = Math.min(cw - 1, x0 + 1), y1 = Math.min(hi, y0 + 1);
+                    float fx = (float) (sx - x0), fy = (float) (sy - y0);
+                    int b0 = (y0 % ringRows) * cw, b1 = (y1 % ringRows) * cw;
+                    int c00 = ring[b0 + x0], c01 = ring[b0 + x1], c10 = ring[b1 + x0], c11 = ring[b1 + x1];
+                    int o = 0xFF000000;
+                    for (int sh = 16; sh >= 0; sh -= 8) {
+                        float a = ((c00 >> sh) & 255) * (1 - fx) + ((c01 >> sh) & 255) * fx;
+                        float b = ((c10 >> sh) & 255) * (1 - fx) + ((c11 >> sh) & 255) * fx;
+                        o |= Math.min(255, Math.max(0, Math.round(a * (1 - fy) + b * fy))) << sh;
+                    }
+                    band[r * cw + u] = o;
+                }
+            });
+            System.arraycopy(band, 0, px, v0 * cw, nb * cw);
+        }
+        return String.format(java.util.Locale.US, ", DISTORTION corrected (max shift %.0f px, %d ms)", maxD, now() - t0);
+    }
+
+    // ASTRO ADAPTIVE SHARPENING (V0.203 dev19, 2026-12-12; default in astro, bench -DnoAstroSharpen = off as before): the lens sharpening
+    // above put black rings around the valley lamps and stars and lifted the sky noise. In astro:
+    // (1) no undershoot (margin AS_MARGIN instead of LS_MARGIN); (2) bright-point guard: where a much
+    // brighter pixel lies within AS_R px (local max - own > AS_PT0..AS_PT1 levels) the darkening fades
+    // out - only brightening stays; (3) dark-sky guard: below AS_D0..AS_D1 levels (local mean) the
+    // sharpening fades out, and the noise coring is stronger (AS_CK instead of LS_CK).
+    static final float AS_MARGIN = Float.parseFloat(System.getProperty("asMargin", "8"));
+    static final int AS_R = Integer.getInteger("asR", 5);
+    static final float AS_PT0 = Float.parseFloat(System.getProperty("asPt0", "20"));
+    static final float AS_PT1 = Float.parseFloat(System.getProperty("asPt1", "50"));
+    static final float AS_D0 = Float.parseFloat(System.getProperty("asD0", "8"));
+    static final float AS_D1 = Float.parseFloat(System.getProperty("asD1", "20"));
+    static final float AS_CK = Float.parseFloat(System.getProperty("asCk", "3"));
+    static final boolean AS_OLD = Boolean.getBoolean("astroSharpOld");   // bench: the plain lens sharpening in astro
+
+    /** Local maximum over a (2r+1)^2 square (separable). */
+    private static float[] localMax(float[] a, int w, int h, int r) {
+        float[] t = new float[w * h], o = new float[w * h];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                float m = -Float.MAX_VALUE;
+                for (int d = Math.max(0, x - r); d <= Math.min(w - 1, x + r); d++) m = Math.max(m, a[y * w + d]);
+                t[y * w + x] = m;
+            }
+        });
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                float m = -Float.MAX_VALUE;
+                for (int d = Math.max(0, y - r); d <= Math.min(h - 1, y + r); d++) m = Math.max(m, t[d * w + x]);
+                o[y * w + x] = m;
+            }
+        });
+        return o;
+    }
+
+    private static String lensSharpen(int[] px, int w, int h, float amount, N8 nl) {
+        return lensSharpen(px, w, h, amount, nl, false);
+    }
+
+    private static String lensSharpen(int[] px, int w, int h, float amount, N8 nl, boolean astroIn) {
+        final boolean as = astroIn && !AS_OLD;
+        final float margin = as ? AS_MARGIN : LS_MARGIN, ck = as ? AS_CK : LS_CK;
+        float[] y = new float[w * h];
+        IntStream.range(0, h).parallel().forEach(r -> {
+            for (int x = 0; x < w; x++) {
+                int c = px[r * w + x];
+                y[r * w + x] = 0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255);
+            }
+        });
+        float[] g1 = gauss(y, w, h, LS_SIG[0]), g2 = gauss(g1, w, h, (float) Math.sqrt(LS_SIG[1] * LS_SIG[1] - LS_SIG[0] * LS_SIG[0])),
+                g3 = gauss(g2, w, h, (float) Math.sqrt(LS_SIG[2] * LS_SIG[2] - LS_SIG[1] * LS_SIG[1]));
+        final float[] ymax = as ? localMax(y, w, h, AS_R) : null;
+        // #123 (user 2026-12-13: "very pronounced halos"): near a strong edge the overshoot beyond the
+        // (2 LS_HR + 1)^2 neighbourhood's range shrinks with that range: margin LS_MARGIN / (1 + (range / LS_HC)^2),
+        // at least LS_HMIN - dark twigs against a bright sky get no bright rim / dark core. Default on (V0.207 dev02, lsHc 12); bench -DlsHalo=false = old.
+        final boolean halo = LS_HALO && !as;
+        final float[] hMax = halo ? localMax(y, w, h, LS_HR) : null, hMin;
+        if (halo) {
+            float[] ny = new float[w * h];
+            for (int i = 0; i < ny.length; i++) ny[i] = -y[i];
+            hMin = localMax(ny, w, h, LS_HR);                         // = -local minimum
+        } else hMin = null;
+        final float k = LS_K * amount;
+        double[] sumS = new double[h];
+        IntStream.range(0, h).parallel().forEach(r -> {
+            float[] out = new float[w];
+            for (int x = 0; x < w; x++) {
+                int i = r * w + x;
+                float n = nl == null ? LS_NDEF : Math.max(0.3f, nl.at(x, r));
+                float att = n <= LS_N0 ? 1f : n >= LS_N1 ? LS_NMIN : 1f - (1f - LS_NMIN) * (n - LS_N0) / (LS_N1 - LS_N0);
+                float[] b = {y[i] - g1[i], g1[i] - g2[i], g2[i] - g3[i]};
+                float s = 0;
+                for (int j = 0; j < 3; j++) {
+                    float t = ck * n * LS_BN[j], bb = b[j] * b[j];
+                    s += LS_GAIN[j] * b[j] * bb / (bb + t * t);
+                }
+                s *= k * att;
+                if (as) {
+                    float dk = (g3[i] - AS_D0) / (AS_D1 - AS_D0);       // (3) dark sky
+                    s *= Math.max(0f, Math.min(1f, dk));
+                    if (s < 0) {                                         // (2) a bright point nearby
+                        float pt = (ymax[i] - y[i] - AS_PT0) / (AS_PT1 - AS_PT0);
+                        s *= 1f - Math.max(0f, Math.min(1f, pt));
+                    }
+                }
+                if (r > 0 && r < h - 1 && x > 0 && x < w - 1) {
+                    float mn = Float.MAX_VALUE, mx = -Float.MAX_VALUE;
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++) {
+                            float v = y[i + dy * w + dx];
+                            mn = Math.min(mn, v);
+                            mx = Math.max(mx, v);
+                        }
+                    float yi = y[i];
+                    s = Math.max(s, Math.min(0f, mn - margin - yi));
+                    s = Math.min(s, Math.max(0f, mx + margin - yi));
+                }
+                if (halo) {
+                    float lo = -hMin[i], hi = hMax[i], rg = (hi - lo) / LS_HC;
+                    float me = Math.max(LS_HMIN, LS_MARGIN / (1 + rg * rg)), yi = y[i];
+                    s = Math.max(s, Math.min(0f, lo - me - yi));
+                    s = Math.min(s, Math.max(0f, hi + me - yi));
+                }
+                s = Math.max(-SHARP_MAX, Math.min(SHARP_MAX, s));
+                out[x] = s;
+                sumS[r] += Math.abs(s);
+            }
+            for (int x = 0; x < w; x++) {
+                float sv = out[x];
+                if (sv == 0) continue;
+                int i = r * w + x, c = px[i];
+                px[i] = 0xFF000000 | clamp8(((c >> 16) & 255) + sv) << 16 | clamp8(((c >> 8) & 255) + sv) << 8
+                        | clamp8((c & 255) + sv);
+            }
+        });
+        double t = 0;
+        for (double v : sumS) t += v;
+        return String.format(java.util.Locale.US, ", LENS SHARPEN%s k %.2f (mean change %.2f levels)",
+                as ? " (astro adaptive)" : astroIn ? " (astro plain)" : "", k, t / ((double) w * h));
+    }
+
+    private static void sharpen(int[] px, int w, int h, float amount, N8 nl) {
         float[] y = new float[w * h];
         IntStream.range(0, h).parallel().forEach(r -> {
             for (int x = 0; x < w; x++) {
@@ -2981,9 +6081,11 @@ final class MergeCore {
             for (int x = 0; x < w; x++) {
                 int i = r * w + x;
                 float d = y[i] - b[i], ad = Math.abs(d);
-                if (ad <= SHARP_THRESH) continue;
+                // #63 step 2: the threshold follows the local noise (only differences clearly above it are edges)
+                float th = nl == null ? SHARP_THRESH : SHARP_THRESH + SHARP_NK * Math.max(0, nl.at(x, r) - SHARP_N0);
+                if (ad <= th) continue;
                 // soft threshold, shadows weaker, size limited
-                float s = Math.signum(d) * Math.min(SHARP_MAX, (ad - SHARP_THRESH) * amount
+                float s = Math.signum(d) * Math.min(SHARP_MAX, (ad - th) * amount
                         * Math.min(1f, b[i] / SHARP_DARK));
                 if (!OLD_SHARP && r > 0 && r < h - 1 && x > 0 && x < w - 1) {
                     // no over- / undershoot: the result stays within its 8 neighbours' range (+ a
@@ -3212,6 +6314,248 @@ final class MergeCore {
         });
     }
 
+    static final int CHROMA_PASSES = Integer.getInteger("chromaPasses", 1);                    // #63 B test
+    static final float CHROMA_DARK = Float.parseFloat(System.getProperty("chromaDark", "0"));   // #63 B test (8-bit luma)
+
+    // ---- #63 NIGHT NOISE step 2 (docs/Plan_night_noise.md): denoise + sharpening that follow the REAL noise.
+    // noise8 = expected noise (8-bit levels) of every half-res pixel in the finished picture: camera noise model /
+    // merge weight, x the develop gain, through the sRGB slope. Bench -DnoiseDn=false = old (fixed chroma pass).
+    static final boolean NOISE_DN = Boolean.parseBoolean(System.getProperty("noiseDn", "true"));
+    static final float LUMA_NK = Float.parseFloat(System.getProperty("lumaNk", "2.5"));     // luma sigma filter: +-k x noise
+    static final int LUMA_NR = Integer.getInteger("lumaNr", 2);                              // its window radius
+    static final float LUMA_NMIN = Float.parseFloat(System.getProperty("lumaNmin", "2.5"));  // below this noise: no luma filter
+    static final float CHROMA_NLO = Float.parseFloat(System.getProperty("chromaNlo", "1"));  // colour: old pass up to here
+    static final float CHROMA_NHI = Float.parseFloat(System.getProperty("chromaNhi", "4"));  // ... wide filter from here
+    static final int CHROMA_NPASSES = Integer.getInteger("chromaNpasses", 6);                // wide = this many box5 passes
+    static final float SHARP_NK = Float.parseFloat(System.getProperty("sharpNk", "2.5"));   // sharpen only above k x noise
+    static final float SHARP_N0 = Float.parseFloat(System.getProperty("sharpN0", "1.5"));   // ... of the noise above this (daylight unchanged)
+
+    interface N8 {
+        float at(int x, int y);
+    }
+
+    float[] noise8;
+    String noiseLog = "";
+
+    private float[] noiseMap(float[] lum, float[] g, int w, int h) {
+        float[] n = null;
+        if (fz != null && w == W2 && h == H2) {       // V0.210 dev02 (#68)
+            long t = now();
+            try {
+                float[] gn = noiseMapGpu(g);
+                fzMs += now() - t;
+                if (fzCheck) {
+                    float[] c = noiseMapCpu(lum, g, w, h);
+                    fzCmp("noise", gn, c, 1f);
+                    n = c;
+                } else {
+                    n = gn;
+                }
+            } catch (Throwable e) {
+                fuseGpuFail("noise", e);
+            }
+        }
+        if (n == null) n = noiseMapCpu(lum, g, w, h);
+        float[] srt = n.clone();
+        Arrays.parallelSort(srt);                     // #68b: the same order, all cores
+        noiseLog = String.format(java.util.Locale.US, ", NOISE MAP median %.1f, 90%% %.1f levels", srt[srt.length / 2],
+                srt[(int) (srt.length * 0.9)]);
+        return n;
+    }
+
+    private float[] noiseMapGpu(float[] g) {
+        int ls = fz.plane(W2, H2), dst = fz.plane(W2, H2);
+        fz.gauss(fzL, ls, 1.5f);
+        if (fzG < 0) fzG = fz.plane(W2, H2);
+        fz.put(fzG, g);                               // the final gain (after the mid anchor)
+        fz.noise(ls, fzWs, fzG, dst, (float) refNoiseS, (float) refNoiseO);
+        float[] n = new float[W2 * H2];
+        fz.get(dst, n);
+        fz.free(ls);
+        fz.free(dst);
+        return n;
+    }
+
+    private float[] noiseMapCpu(float[] lum, float[] g, int w, int h) {
+        final float[] ws = devWsum != null && devWsum.length == lum.length ? devWsum : null;
+        final float[] ls = gauss(lum, w, h, 1.5f);
+        final double rS = refNoiseS, rO = refNoiseO;
+        float[] n = new float[w * h];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                int i = y * w + x;
+                double l = Math.max(0, ls[i]);
+                double sig = Math.sqrt(Math.max(1e-12, rS * l + rO) / Math.max(1, ws != null ? ws[i] : 1));
+                n[i] = (float) Math.min(255, vis8(l * g[i], sig * g[i]));
+            }
+        });
+        return n;
+    }
+
+    // V0.203 dev17 #63 COARSE NOISE (user 2026-12-12, #97 ISO 3200 x12 short of light: 10-20 px colour + luma
+    // blotches the 5x5 / 6x box5 filters leave): the image f x smaller, sigma filter (radius CN_R, CN_IT passes,
+    // range k x noise), ONLY the low-pass difference added back (fine detail unchanged); weight 0 at noise CN_N0
+    // .. 1 at CN_N1 levels; colour also at CN_FC2 (range CN_KC2), luma also at CN_F2 (CN_KY2); fewer than CN_MINCNT
+    // similar neighbours (an isolated blob): 3x3 median. Bench: -DcoarseDn=false (dev16), -DcnF, -DcnF2, -DcnFc2, -DcnR,
+    // -DcnIt, -DcnKy, -DcnKy2, -DcnKc, -DcnKc2, -DcnMinCnt, -DcnN0, -DcnN1
+    static final boolean COARSE_DN = Boolean.parseBoolean(System.getProperty("coarseDn", "true"));
+    static final int CN_F = Integer.getInteger("cnF", 8);
+    static final int CN_R = Integer.getInteger("cnR", 2);
+    static final int CN_IT = Integer.getInteger("cnIt", 2);
+    static final float CN_KY = Float.parseFloat(System.getProperty("cnKy", "1.0"));
+    static final float CN_KC = Float.parseFloat(System.getProperty("cnKc", "1.0"));
+    static final int CN_F2 = Integer.getInteger("cnF2", 4);
+    static final int CN_FC2 = Integer.getInteger("cnFc2", 16);
+    static final float CN_KC2 = Float.parseFloat(System.getProperty("cnKc2", "0.6"));
+    static final int CN_MINCNT = Integer.getInteger("cnMinCnt", 6);
+    static final float CN_KY2 = Float.parseFloat(System.getProperty("cnKy2", "0.4"));
+    static final float CN_N0 =Float.parseFloat(System.getProperty("cnN0", "3"));
+    static final float CN_N1 = Float.parseFloat(System.getProperty("cnN1", "8"));
+
+    /** Coarse noise of a (w x h, noise map n of the same size): see COARSE_DN; in place. */
+    private static void coarseDn(float[] a, int w, int h, float[] n, int f, float k) {
+        final int wq = (w + f - 1) / f, hq = (h + f - 1) / f;
+        float[] q = new float[wq * hq], nq = new float[wq * hq];
+        IntStream.range(0, hq).parallel().forEach(qy -> {
+            for (int qx = 0; qx < wq; qx++) {
+                double s = 0, sn = 0;
+                int c = 0;
+                for (int y = qy * f; y < Math.min(h, qy * f + f); y++)
+                    for (int x = qx * f; x < Math.min(w, qx * f + f); x++) {
+                        s += a[y * w + x];
+                        sn += n[y * w + x];
+                        c++;
+                    }
+                q[qy * wq + qx] = (float) (s / c);
+                nq[qy * wq + qx] = (float) (sn / c);
+            }
+        });
+        float[] cur = q;
+        for (int it = 0; it < CN_IT; it++) {
+            final float[] src = cur, dst = new float[wq * hq];
+            IntStream.range(0, hq).parallel().forEach(qy -> {
+                for (int qx = 0; qx < wq; qx++) {
+                    float c0 = src[qy * wq + qx], th = k * nq[qy * wq + qx], s = 0;
+                    int cnt = 0;
+                    for (int dy = -CN_R; dy <= CN_R; dy++) {
+                        int ry = Math.min(hq - 1, Math.max(0, qy + dy)) * wq;
+                        for (int dx = -CN_R; dx <= CN_R; dx++) {
+                            float v = src[ry + Math.min(wq - 1, Math.max(0, qx + dx))];
+                            if (Math.abs(v - c0) <= th) {
+                                s += v;
+                                cnt++;
+                            }
+                        }
+                    }
+                    float v = s / cnt;
+                    if (cnt < CN_MINCNT) {                    // an isolated blob (sigma filters keep it): 3x3 median
+                        float[] m9 = new float[9];
+                        int k9 = 0;
+                        for (int dy = -1; dy <= 1; dy++) {
+                            int ry = Math.min(hq - 1, Math.max(0, qy + dy)) * wq;
+                            for (int dx = -1; dx <= 1; dx++) m9[k9++] = src[ry + Math.min(wq - 1, Math.max(0, qx + dx))];
+                        }
+                        Arrays.sort(m9);
+                        v = m9[4];
+                    }
+                    dst[qy * wq + qx] = v;
+                }
+            });
+            cur = dst;
+        }
+        final float[] dd = new float[wq * hq], fin = cur;
+        for (int i = 0; i < dd.length; i++) dd[i] = fin[i] - q[i];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            float fy = Math.min(hq - 1.001f, Math.max(0, (y + 0.5f) / f - 0.5f));
+            for (int x = 0; x < w; x++) {
+                int i = y * w + x;
+                float t = Math.min(1, Math.max(0, (n[i] - CN_N0) / (CN_N1 - CN_N0)));
+                if (t <= 0) continue;
+                float fx = Math.min(wq - 1.001f, Math.max(0, (x + 0.5f) / f - 0.5f));
+                a[i] += t * bilinear(dd, wq, hq, fx, fy);
+            }
+        });
+    }
+
+    /** Luma: sigma filter with a range of LUMA_NK x the local noise; chroma: old pass blended with a wide one by the noise. */
+    private static void noiseDenoise(int[] px, int w, int h, N8 nl) {
+        int w2 = w / 2, h2 = h / 2;
+        float[] Y = new float[w * h];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                int c = px[y * w + x];
+                Y[y * w + x] = 0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255);
+            }
+        });
+        float[] cb = new float[w2 * h2], cr = new float[w2 * h2], nh = new float[w2 * h2];
+        IntStream.range(0, h2).parallel().forEach(y -> {
+            for (int x = 0; x < w2; x++) {
+                float sb = 0, sr = 0;
+                for (int d = 0; d < 4; d++) {
+                    int o = (2 * y + d / 2) * w + 2 * x + d % 2, c = px[o];
+                    sb += (c & 255) - Y[o];
+                    sr += ((c >> 16) & 255) - Y[o];
+                }
+                cb[y * w2 + x] = sb / 4;
+                cr[y * w2 + x] = sr / 4;
+                nh[y * w2 + x] = nl.at(2 * x, 2 * y);
+            }
+        });
+        float[] cb1 = box5(median3(cb, w2, h2), w2, h2), cr1 = box5(median3(cr, w2, h2), w2, h2);
+        float[] cbW = cb1, crW = cr1;
+        for (int p = 1; p < CHROMA_NPASSES; p++) {
+            cbW = box5(cbW, w2, h2);
+            crW = box5(crW, w2, h2);
+        }
+        final float[] fcb = new float[w2 * h2], fcr = new float[w2 * h2], fb1 = cb1, fr1 = cr1, fbW = cbW, frW = crW;
+        IntStream.range(0, w2 * h2).parallel().forEach(i -> {
+            float t = Math.min(1, Math.max(0, (nh[i] - CHROMA_NLO) / (CHROMA_NHI - CHROMA_NLO)));
+            fcb[i] = fb1[i] + t * (fbW[i] - fb1[i]);
+            fcr[i] = fr1[i] + t * (frW[i] - fr1[i]);
+        });
+        if (COARSE_DN) {                              // V0.203 dev17 #63: coarse (blotchy) noise of very dark pictures
+            coarseDn(fcb, w2, h2, nh, CN_F / 2, CN_KC);
+            coarseDn(fcr, w2, h2, nh, CN_F / 2, CN_KC);
+            if (CN_FC2 > 0) {                         // the largest colour patches (gentler range)
+                coarseDn(fcb, w2, h2, nh, CN_FC2 / 2, CN_KC2);
+                coarseDn(fcr, w2, h2, nh, CN_FC2 / 2, CN_KC2);
+            }
+            float[] nf = new float[w * h];
+            IntStream.range(0, h).parallel().forEach(y -> {
+                for (int x = 0; x < w; x++) nf[y * w + x] = nl.at(x, y);
+            });
+            coarseDn(Y, w, h, nf, CN_F, CN_KY);
+            if (CN_F2 > 0) coarseDn(Y, w, h, nf, CN_F2, CN_KY2);   // the medium (3-8 px) luma grain
+        }
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                float n = nl.at(x, y), yy = Y[y * w + x];
+                if (n > LUMA_NMIN) {
+                    float th = LUMA_NK * n, c0 = yy, s = 0;
+                    int cnt = 0;
+                    for (int dy = -LUMA_NR; dy <= LUMA_NR; dy++) {
+                        int ry = Math.min(h - 1, Math.max(0, y + dy)) * w;
+                        for (int dx = -LUMA_NR; dx <= LUMA_NR; dx++) {
+                            float v = Y[ry + Math.min(w - 1, Math.max(0, x + dx))];
+                            if (Math.abs(v - c0) <= th) {
+                                s += v;
+                                cnt++;
+                            }
+                        }
+                    }
+                    float f = Math.min(1, (n - LUMA_NMIN) / LUMA_NMIN);   // soft start
+                    yy = c0 + f * (s / cnt - c0);
+                }
+                float fx = Math.min(w2 - 1.001f, Math.max(0, (x + 0.5f) / 2 - 0.5f));
+                float fy = Math.min(h2 - 1.001f, Math.max(0, (y + 0.5f) / 2 - 0.5f));
+                float ncb = bilinear(fcb, w2, h2, fx, fy), ncr = bilinear(fcr, w2, h2, fx, fy);
+                float nr = yy + ncr, nb = yy + ncb;
+                float ng = (yy - 0.299f * nr - 0.114f * nb) / 0.587f;
+                px[y * w + x] = 0xFF000000 | clamp8(nr) << 16 | clamp8(ng) << 8 | clamp8(nb);
+            }
+        });
+    }
+
     /** Colour noise: chroma (Cb, Cr) at half resolution, 3x3 median + 5x5 box, back to full res. */
     private static void chromaDenoise(int[] px, int w, int h) {
         int w2 = w / 2, h2 = h / 2;
@@ -3231,19 +6575,64 @@ final class MergeCore {
             }
         });
         float[] cbm = box5(median3(cb, w2, h2), w2, h2), crm = box5(median3(cr, w2, h2), w2, h2);
+        for (int p = 1; p < CHROMA_PASSES; p++) {           // #63 B test: wider (night: blotches of 10-20 px)
+            cbm = box5(cbm, w2, h2);
+            crm = box5(crm, w2, h2);
+        }
+        final float[] fcb = cbm, fcr = crm;
+        final float[] yf = LUMA_DN > 0 ? lumaSigma(px, w, h) : null;
         IntStream.range(0, h).parallel().forEach(y -> {
             for (int x = 0; x < w; x++) {
                 int c = px[y * w + x];
                 int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
                 float yy = 0.299f * r + 0.587f * g + 0.114f * b;
+                if (yf != null) {                                  // #63 B test: luma grain, dark tones only
+                    float wgt = Math.min(1, Math.max(0, (2 * LUMA_DARK - yy) / LUMA_DARK));
+                    yy += wgt * (yf[y * w + x] - yy);
+                }
                 float fx = Math.min(w2 - 1.001f, Math.max(0, (x + 0.5f) / 2 - 0.5f));
                 float fy = Math.min(h2 - 1.001f, Math.max(0, (y + 0.5f) / 2 - 0.5f));
-                float ncb = bilinear(cbm, w2, h2, fx, fy), ncr = bilinear(crm, w2, h2, fx, fy);
+                float ncb = bilinear(fcb, w2, h2, fx, fy), ncr = bilinear(fcr, w2, h2, fx, fy);
+                if (CHROMA_DARK > 0 && yy < CHROMA_DARK) {      // #63 B test: dark pixels less colourful
+                    float s = yy / CHROMA_DARK;
+                    ncb *= s;
+                    ncr *= s;
+                }
                 float nr = yy + ncr, nb = yy + ncb;
                 float ng = (yy - 0.299f * nr - 0.114f * nb) / 0.587f;
                 px[y * w + x] = 0xFF000000 | clamp8(nr) << 16 | clamp8(ng) << 8 | clamp8(nb);
             }
         });
+    }
+
+    static final float LUMA_DN = Float.parseFloat(System.getProperty("lumaDn", "0"));       // #63 B test: sigma (8-bit)
+    static final float LUMA_DARK = Float.parseFloat(System.getProperty("lumaDark", "60"));  // full below, off at 2x
+    static final int LUMA_R = Integer.getInteger("lumaR", 2);                               // window radius
+
+    /** Sigma filter on luma: mean of the window pixels within +-LUMA_DN of the centre (keeps edges). */
+    private static float[] lumaSigma(int[] px, int w, int h) {
+        float[] Y = new float[w * h], out = new float[w * h];
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                int c = px[y * w + x];
+                Y[y * w + x] = 0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255);
+            }
+        });
+        IntStream.range(0, h).parallel().forEach(y -> {
+            for (int x = 0; x < w; x++) {
+                float c0 = Y[y * w + x], s = 0;
+                int n = 0;
+                for (int dy = -LUMA_R; dy <= LUMA_R; dy++) {
+                    int yy = Math.min(h - 1, Math.max(0, y + dy));
+                    for (int dx = -LUMA_R; dx <= LUMA_R; dx++) {
+                        float v = Y[yy * w + Math.min(w - 1, Math.max(0, x + dx))];
+                        if (Math.abs(v - c0) <= LUMA_DN) { s += v; n++; }
+                    }
+                }
+                out[y * w + x] = s / n;
+            }
+        });
+        return out;
     }
 
     private static int clamp8(float v) {

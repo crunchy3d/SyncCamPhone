@@ -46,8 +46,10 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
 
     private Spinner cameraSpinner;
     private EditText fpsEdit, exposureEdit, isoEdit, stepEdit, zoomEdit;
-    private Button infoButton, runButton, shareButton, darkButton;
+    private Button infoButton, runButton, shareButton, darkButton, physButton, astroTimingButton;
     private DarkTest dark;
+    private PhysRawTest phys;   // V0.204 dev01
+    private AstroTimingTest astroTiming;   // V0.205 dev01
     private android.content.res.ColorStateList outColors;
     private TextureView preview;
     private TextView output;
@@ -70,7 +72,9 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
                 + "1. 'Camera info' lists sync-relevant properties of all cameras.\n"
                 + "2. 'Timing test' streams the selected camera with manual exposure, measures\n"
                 + "   the frame period and checks whether a one-frame change of the frame\n"
-                + "   duration shifts the phase of all later frames.\n\n"
+                + "   duration shifts the phase of all later frames.\n"
+                + "3. 'Physical RAW test' (V0.204): can the wide / telephoto sensors deliver RAW\n"
+                + "   (for HDR+ / Astro)? About 1-2 min, point the phone at a lit scene.\n\n"
                 + "Reports are saved to " + "Download/" + App.FOLDER + " and can be shared.\n");
     }
 
@@ -86,6 +90,16 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
             dark = null;
             setBusy(false);
             dimScreen(false);
+        }
+        if (phys != null) {
+            phys.cancel();
+            phys = null;
+            setBusy(false);
+        }
+        if (astroTiming != null) {
+            astroTiming.cancel();
+            astroTiming = null;
+            setBusy(false);
         }
     }
 
@@ -147,7 +161,11 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
         root.addView(buttons);
         LinearLayout buttons2 = new LinearLayout(this);
         darkButton = button(buttons2, "Dark frames (ISO noise test, ~2.5 min)");
+        physButton = button(buttons2, "Physical RAW test (wide / tele, ~2 min)");
         root.addView(buttons2);
+        LinearLayout buttons3 = new LinearLayout(this);
+        astroTimingButton = button(buttons3, "Astro start-timing test (~7 min)");
+        root.addView(buttons3);
 
         preview = new TextureView(this);
         root.addView(preview, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(150)));
@@ -166,6 +184,8 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
         runButton.setOnClickListener(v -> runTest());
         shareButton.setOnClickListener(v -> share());
         darkButton.setOnClickListener(v -> runDark());
+        physButton.setOnClickListener(v -> runPhys());
+        astroTimingButton.setOnClickListener(v -> runAstroTiming());
     }
 
     private void loadCameraList() {
@@ -209,6 +229,8 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
         runButton.setEnabled(!busy);
         shareButton.setEnabled(!busy);
         if (darkButton != null) darkButton.setEnabled(!busy);
+        if (physButton != null) physButton.setEnabled(!busy);
+        if (astroTimingButton != null) astroTimingButton.setEnabled(!busy);
         cameraSpinner.setEnabled(!busy);
     }
 
@@ -295,6 +317,80 @@ public class ProbeActivity extends Activity implements TimingTest.Listener {
             }
         });
         dark.start();
+    }
+
+    /** V0.204 dev01: Physical RAW test - RAW from the wide / telephoto sensors of the logical camera(s). */
+    private void runPhys() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        if (!preview.isAvailable()) {
+            Toast.makeText(this, "Preview not ready yet, try again.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        setBusy(true);
+        setReport("Physical RAW test: keep the phone still, pointed at a lit scene (~2 min).\n");
+        phys = new PhysRawTest(this, cameraManager, preview.getSurfaceTexture(), new PhysRawTest.Listener() {
+            @Override public void onProgress(String message) {
+                runOnUiThread(() -> output.setText(message));
+            }
+
+            @Override public void onDone(String report) {
+                runOnUiThread(() -> {
+                    setReport("Physical RAW test finished.\n\n" + report);
+                    setBusy(false);
+                    phys = null;
+                    buzz2();
+                });
+            }
+
+            @Override public void onError(String message) {
+                runOnUiThread(() -> {
+                    setReport("Physical RAW test stopped: " + message);
+                    setBusy(false);
+                    phys = null;
+                });
+            }
+        });
+        phys.start();
+    }
+
+    /** V0.205 dev01: Astro start-timing test - how exactly the first Astro frame starts (this phone alone). */
+    private void runAstroTiming() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.CAMERA}, REQ_CAMERA);
+            return;
+        }
+        if (!preview.isAvailable()) {
+            Toast.makeText(this, "Preview not ready yet, try again.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        setBusy(true);
+        setReport("Astro start-timing test: 24 Astro starts (12 with long frames), the phone can lie anywhere (~7 min).\n");
+        astroTiming = new AstroTimingTest(this, cameraManager, preview.getSurfaceTexture(), new AstroTimingTest.Listener() {
+            @Override public void onProgress(String message) {
+                runOnUiThread(() -> output.setText(message));
+            }
+
+            @Override public void onDone(String report) {
+                runOnUiThread(() -> {
+                    setReport("Astro start-timing test finished.\n\n" + report);
+                    setBusy(false);
+                    astroTiming = null;
+                    buzz2();
+                });
+            }
+
+            @Override public void onError(String message) {
+                runOnUiThread(() -> {
+                    setReport("Astro start-timing test stopped: " + message);
+                    setBusy(false);
+                    astroTiming = null;
+                });
+            }
+        });
+        astroTiming.start();
     }
 
     /**

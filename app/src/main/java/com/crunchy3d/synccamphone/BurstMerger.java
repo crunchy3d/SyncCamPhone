@@ -3,7 +3,6 @@ package com.crunchy3d.synccamphone;
 import android.graphics.Bitmap;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CaptureResult;
-import android.hardware.camera2.TotalCaptureResult;
 import android.media.Image;
 
 import java.nio.ByteOrder;
@@ -24,7 +23,7 @@ final class BurstMerger {
     final int W, H;
     private final int[] color = new int[4];
 
-    BurstMerger(CameraCharacteristics chars, TotalCaptureResult ref, int width, int height) {
+    BurstMerger(CameraCharacteristics chars, CaptureResult ref, int width, int height) {
         W = width;
         H = height;
         MergeCore.Meta m = new MergeCore.Meta();
@@ -76,7 +75,57 @@ final class BurstMerger {
         Integer iso = ref.get(CaptureResult.SENSOR_SENSITIVITY);
         if (et != null) m.exposureNs = et;
         if (iso != null) m.iso = iso;
+        // V0.204 dev03: lens distortion of the RAW sensor (the frame's own values first - they may follow the
+        // focus -, else the sensor's characteristics); MergeCore corrects it after the develop
+        float[] dist = ref.get(CaptureResult.LENS_DISTORTION);
+        if (dist == null) dist = chars.get(CameraCharacteristics.LENS_DISTORTION);
+        float[] intr = ref.get(CaptureResult.LENS_INTRINSIC_CALIBRATION);
+        if (intr == null) intr = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION);
+        android.graphics.Rect pc = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
+        m.lensDist = dist != null && dist.length >= 5 ? dist.clone() : null;
+        m.lensIntr = intr != null && intr.length >= 5 ? intr.clone() : null;
+        if (pc != null) m.preCorr = new int[]{pc.left, pc.top, pc.width(), pc.height()};
+        m.camCorrects = camCorrects(chars);
+        String rk = PhotoBurst.rawKind;
+        m.lensWide = rk == null ? null : rk.equals("wide");
         core = new MergeCore(m);
+    }
+
+    /** dev03a: the camera offers its own distortion correction (a mode other than OFF) - only then are its
+     *  distortion values used and reliable (Pixel 7a: OFF + FAST; Pixel 4: OFF only). */
+    static boolean camCorrects(CameraCharacteristics chars) {
+        int[] modes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES);
+        if (modes != null) for (int md : modes) if (md != android.hardware.camera2.CameraMetadata.DISTORTION_CORRECTION_MODE_OFF) return true;
+        return false;
+    }
+
+    /** burst.txt lines with the RAW sensor's lens data (for the bench), or "". */
+    static String lensLines(CameraCharacteristics chars, CaptureResult ref) {
+        StringBuilder sb = new StringBuilder();
+        float[] dist = ref != null ? ref.get(CaptureResult.LENS_DISTORTION) : null;
+        if (dist == null) dist = chars.get(CameraCharacteristics.LENS_DISTORTION);
+        float[] intr = ref != null ? ref.get(CaptureResult.LENS_INTRINSIC_CALIBRATION) : null;
+        if (intr == null) intr = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION);
+        android.graphics.Rect pc = chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE);
+        if (dist != null && dist.length >= 5) {
+            sb.append("lens_distortion");
+            for (int i = 0; i < 5; i++) sb.append(' ').append(dist[i]);
+            sb.append('\n');
+        }
+        if (intr != null && intr.length >= 5) {
+            sb.append("lens_intrinsics");
+            for (int i = 0; i < 5; i++) sb.append(' ').append(intr[i]);
+            sb.append('\n');
+        }
+        if (PhotoBurst.rawKind != null) sb.append("lens_kind ").append(PhotoBurst.rawKind).append('\n');
+        int[] modes = chars.get(CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES);
+        sb.append("distortion_modes");
+        if (modes == null || modes.length == 0) sb.append(" none");
+        else for (int md : modes) sb.append(' ').append(md);
+        sb.append('\n');
+        if (pc != null) sb.append("precorr ").append(pc.left).append(' ').append(pc.top).append(' ')
+                .append(pc.width()).append(' ').append(pc.height()).append('\n');
+        return sb.toString();
     }
 
     /**
@@ -88,11 +137,11 @@ final class BurstMerger {
     // gave NaN weights - black blocks in HDR photos (BeamCam 2026-11-19, Pixel app 2026-11-20)
     static final double O_MIN = 1.0 / (1023.0 * 1023.0);
 
-    void setNoise(java.util.List<TotalCaptureResult> results) {
+    void setNoise(java.util.List<CaptureResult> results) {
         int n = results.size();
         double[] s = new double[n], o = new double[n];
         for (int k = 0; k < n; k++) {
-            TotalCaptureResult r = results.get(k);
+            CaptureResult r = results.get(k);
             android.util.Pair<Double, Double>[] p = r == null ? null : r.get(CaptureResult.SENSOR_NOISE_PROFILE);
             if (p == null || p.length < 4) return;
             double ss = 0, oo = 0;
@@ -163,7 +212,7 @@ final class BurstMerger {
     }
 
     /** Noise model of one frame (greens' mean S, O), or null. */
-    private double[] noiseOf(TotalCaptureResult r) {
+    private double[] noiseOf(CaptureResult r) {
         android.util.Pair<Double, Double>[] p = r == null ? null : r.get(CaptureResult.SENSOR_NOISE_PROFILE);
         if (p == null || p.length < 4) return null;
         double ss = 0, oo = 0;
@@ -178,7 +227,7 @@ final class BurstMerger {
     }
 
     /** Merge during the capture: n frames, all with the reference's noise until their own is known. */
-    void initNoise(int n, TotalCaptureResult ref) {
+    void initNoise(int n, CaptureResult ref) {
         double[] so = noiseOf(ref);
         if (so == null) return;
         core.noiseS = new double[n];
@@ -187,11 +236,29 @@ final class BurstMerger {
         java.util.Arrays.fill(core.noiseO, so[1]);
     }
 
-    void setNoise(int k, TotalCaptureResult r) {
+    void setNoise(int k, CaptureResult r) {
         double[] so = noiseOf(r);
         if (so == null || core.noiseS == null) return;
         core.noiseS[k] = so[0];
         core.noiseO[k] = so[1];
+    }
+
+    /**
+     * V0.209 dev02 (#70): {wb(4), ccm(9)} of one frame as the app develops it (the frame's
+     * COLOR_CORRECTION gains + transform; a much too weak matrix -> the sensor's calibration,
+     * as in the merge), for DngPatch.setColour of single-frame DNGs. Null when missing.
+     */
+    static float[][] colourOf(CameraCharacteristics chars, CaptureResult r) {
+        if (r == null) return null;
+        android.hardware.camera2.params.RggbChannelVector g = r.get(CaptureResult.COLOR_CORRECTION_GAINS);
+        android.hardware.camera2.params.ColorSpaceTransform t = r.get(CaptureResult.COLOR_CORRECTION_TRANSFORM);
+        if (g == null || t == null) return null;
+        float[] wb = {g.getRed(), g.getGreenEven(), g.getGreenOdd(), g.getBlue()};
+        float[] ccm = new float[9];
+        for (int i = 0; i < 9; i++) ccm[i] = t.getElement(i % 3, i / 3).floatValue();
+        float[] cal = ColorCal.calibrated(chars, wb);
+        if (cal != null && ColorCal.strength(ccm) < 0.5 * ColorCal.strength(cal)) System.arraycopy(cal, 0, ccm, 0, 9);
+        return new float[][]{wb, ccm};
     }
 
     /** Merged Bayer -> 16-bit little-endian raw buffer for DngCreator. */

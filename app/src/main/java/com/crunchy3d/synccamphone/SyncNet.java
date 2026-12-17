@@ -44,6 +44,13 @@ final class SyncNet {
     //                   |lens (36: Lenses kind this camera uses now, -1 = unknown)
     //                   ... |clash (42, dev11: last file name Android had to rename on that phone,
     //                   "3D_img_0005-r.jpg -> 3D_img_0005-r (1).jpg", or -)
+    //                   |savedDrift (43, V0.110 dev06: the drift this camera saved for the CONTROL, ns/s, or -;
+    //                   the CONTROL keeps the negative for that camera, so a CONTROL <-> CAMERA swap starts fast)
+    //                   |jpegK (44, V0.203 dev09: this phone's learned JPEG AE correction, exposure factor)
+    //                   |level (45, V0.206 dev01: "level;pitch" in degrees after its own offsets, "-" = n/a)
+    //                   |longCheck (46, V0.208 dev11: "seq:list" its long frames' starts, LongCheck)
+    //                   |longCal (47, V0.208 dev12g: its Long-frame test "lat/tail/e:l,e:l" ns, "-" = none)
+    //                   |alert (48, V0.208 dev12g: its newest burst problem "n^text^text", "-" = none; PhotoBurst.alert)
     static final String STATUS = "STATUS";
     static final int STATUS_FIELDS = 26;
     // master -> camera: STATE|seq|running|periodNs|exposureNs|iso|align|refId|refValid|refT0|refPeriodNs
@@ -74,6 +81,20 @@ final class SyncNet {
     //                   |... |previewW (56: preview width limit 1920 / 1280 / 960 / 720)|fillLost (57: 1 = fill lost video frames)
     //                   |timelapse (54: 0, or the number of the time-lapse's first photo: folder Timelapse_NNNN)
     //                   |sideWarn (55: "-", or the warning naming the phones that share a side, e.g. LEFT)
+    //                   |... 58-64 sync controller ... |frontOff (65, V0.110: 1 = the lens chips skip the front lens)
+    //                   |burstDng (66, V0.203 dev08: 1 = HDR+ / Astro also save the merged DNG, "Save DNG")
+    //                   |jpegLearn (67, dev09: 1 = the exposure is the last JPEG AE's result: the phones learn from
+    //                   their JPEGs)|jpegK (68, dev09: the JPEG correction the CONTROL applied = the smallest)
+    //                   |timerEnd (69, dev11: self-timer shot in master ns, 0 = none; the phones show the countdown)
+    //                   |lightColour (70, V0.205 dev05: astro light colour, MergeCore.LIGHT_NAMES 0 White .. 2 Full)
+    //                   |leveller (71, V0.206 dev01: 1 = leveller on every phone's preview, 0 = off)
+    //                   |levelLine (72, V0.206 dev05: 1 = the moving leveller line on every phone)
+    //                   |levelDashed (73, V0.206 dev05: 1 = the fixed dashed line on every phone)
+    //                   |longCheck (74, V0.208 dev11: LongCheck.stateField())
+    //                   |longLatMax (75, V0.208 dev12: the largest Long-frame test latency of all phones, 0 = n/a)
+    //                   |longTestSeq (76, V0.208 dev12: +1 = every phone runs its Long-frame test)
+    //                   |previewGain (77, V0.208 dev12l: live picture brightening, linear light, 1 = off)
+    //                   |dngCompress (78, V0.209 dev01 #69: 1 = DNGs lossless compressed, 0 = uncompressed)
     // recStart / recStop: master time of the first / last recorded frame (recStop 0 = not set)
     // soundOffsetNs: added to the sound timestamps (negative = sound earlier; Pixel 7a about -50 ms)
     // asymNs: Wi-Fi delay asymmetry correction, subtracted from the camera's master-time stamps
@@ -83,6 +104,13 @@ final class SyncNet {
     static final String STATE = "STATE";
     // master -> cameras after its HDR burst's develop has started: TONE|photoSeq|MergeCore.Tone text
     static final String TONE = "TONE";
+    // V0.203 dev17: master -> cameras before its fusion: TONE0|photoSeq|MergeCore.Tone text (wb, ccm, fusion
+    // exposures valid only); older cameras ignore it and wait for TONE
+    static final String TONE0 = "TONE0";
+    // V0.203 dev05: master -> cameras after its develop: TONEB|photoSeq|black point level (8-bit luma)
+    static final String TONEB = "TONEB";
+    // V0.110 dev04: master -> cameras, "Reset settings" with "also on the camera phones": RESET|id (sent 3x)
+    static final String RESET = "RESET";
     static final int STATE_FIELDS = 37;
 
     static String join(float[] v) {
@@ -186,6 +214,29 @@ final class SyncNet {
             if (r.isDefaultRoute() && r.getGateway() instanceof Inet4Address) return r.getGateway();
         }
         return null;
+    }
+
+    /** V0.207 dev01 (#64): the IPv4 address + prefix of this phone on network n (null = none). */
+    static android.net.LinkAddress ipv4Subnet(Context ctx, Network n) {
+        LinkProperties lp = ctx.getSystemService(ConnectivityManager.class).getLinkProperties(n);
+        if (lp == null) return null;
+        for (android.net.LinkAddress la : lp.getLinkAddresses()) {
+            if (la.getAddress() instanceof Inet4Address) return la;
+        }
+        return null;
+    }
+
+    /** V0.207 dev01 (#64): is a inside the IPv4 subnet of la? */
+    static boolean inSubnet(android.net.LinkAddress la, InetAddress a) {
+        if (!(a instanceof Inet4Address) || !(la.getAddress() instanceof Inet4Address)) return false;
+        byte[] x = la.getAddress().getAddress(), y = a.getAddress();
+        int bits = la.getPrefixLength();
+        for (int i = 0; i < 4; i++) {
+            int m = bits >= 8 ? 0xFF : bits <= 0 ? 0 : (0xFF << (8 - bits)) & 0xFF;
+            if ((x[i] & m) != (y[i] & m)) return false;
+            bits -= 8;
+        }
+        return true;
     }
 
     /** Stable per-device id and a short display name such as "Pixel 7a #3F2A". */

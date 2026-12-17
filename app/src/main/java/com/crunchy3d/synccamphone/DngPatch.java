@@ -228,6 +228,133 @@ final class DngPatch {
         }
     }
 
+    static final int TAG_CM1 = 50721, TAG_CM2 = 50722, TAG_CC1 = 50723, TAG_CC2 = 50724, TAG_NEUTRAL = 50728,
+            TAG_ILL1 = 50778, TAG_ILL2 = 50779, TAG_FM1 = 50964, TAG_FM2 = 50965;
+
+    /**
+     * V0.209 dev02 (#70): the DNG gets the colour the app develops with, so raw editors start from
+     * the app's colours (RawTherapee, Lightroom, ...): DngCreator writes the sensor's static
+     * calibration matrices and the frame's own AWB, the app uses the frame's colour matrix (and in
+     * stereo the CONTROL's shared white balance). Written: ColorMatrix1/2 (XYZ -> camera, from the
+     * app's matrix and white balance), ForwardMatrix1/2 (white-balanced camera -> XYZ D50), both
+     * illuminants D65, CameraCalibration1/2 = identity (the matrix is this unit's own), AsShotNeutral
+     * from the white balance. wb = r, g_even, g_odd, b gains; ccm = rows, white-balanced camera
+     * RGB -> linear sRGB. Pixels are not touched. Returns the number of patched tags (9 expected).
+     */
+    static int setColour(String path, float[] wb, float[] ccm) throws IOException {
+        double g = (wb[1] + wb[2]) / 2;
+        double[] gn = {wb[0] / g, 1, wb[3] / g};
+        double[][] c = new double[3][3];
+        for (int i = 0; i < 9; i++) c[i / 3][i % 3] = ccm[i];
+        double[][] m = {{0.4124564, 0.3575761, 0.1804375}, {0.2126729, 0.7151522, 0.0721750},
+                {0.0193339, 0.1191920, 0.9503041}};                  // linear sRGB -> XYZ (D65)
+        double[][] brad = {{1.0478112, 0.0228866, -0.0501270}, {0.0295424, 0.9904844, -0.0170491},
+                {-0.0092345, 0.0150436, 0.7521316}};                 // Bradford D65 -> D50
+        double[][] camToXyz = mul(m, c);
+        double[][] withWb = mul(camToXyz, new double[][]{{gn[0], 0, 0}, {0, 1, 0}, {0, 0, gn[2]}});
+        double[][] cm = inv(withWb);                                 // XYZ -> camera
+        double[] d65 = {0.95047, 1.0, 1.08883};
+        double mx = 0;
+        for (int i = 0; i < 3; i++) mx = Math.max(mx, cm[i][0] * d65[0] + cm[i][1] * d65[1] + cm[i][2] * d65[2]);
+        if (!(mx > 0)) throw new IOException("bad colour matrix");
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) cm[i][j] /= mx;
+        double[][] fm = mul(brad, camToXyz);                         // white-balanced camera -> XYZ D50
+        // ForwardMatrix rule: camera neutral (1,1,1) -> D50 white; rows of an Android matrix sum to ~1
+        double[] d50 = {0.96422, 1.0, 0.82521};
+        for (int i = 0; i < 3; i++) {
+            double s = fm[i][0] + fm[i][1] + fm[i][2];
+            if (Math.abs(s) > 1e-6) for (int j = 0; j < 3; j++) fm[i][j] *= d50[i] / s;
+        }
+        double[][] id = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        double[] neutral = {1 / gn[0], 1, 1 / gn[2]};
+        int patched = 0;
+        try (RandomAccessFile f = new RandomAccessFile(path, "rw")) {
+            byte[] h = new byte[8];
+            f.readFully(h);
+            boolean le;
+            if (h[0] == 'I' && h[1] == 'I') le = true;
+            else if (h[0] == 'M' && h[1] == 'M') le = false;
+            else throw new IOException("not a TIFF/DNG");
+            long ifd = u32(h, 4, le);                                // the colour tags are in IFD0
+            byte[] c2 = read(f, ifd, 2);
+            int n = u16(c2, 0, le);
+            byte[] e = read(f, ifd + 2, 12 * n);
+            for (int i = 0; i < n; i++) {
+                int o = 12 * i;
+                int tag = u16(e, o, le), type = u16(e, o + 2, le);
+                long count = u32(e, o + 4, le);
+                double[] vals;
+                if (tag == TAG_CM1 || tag == TAG_CM2) vals = flat(cm);
+                else if (tag == TAG_FM1 || tag == TAG_FM2) vals = flat(fm);
+                else if (tag == TAG_CC1 || tag == TAG_CC2) vals = flat(id);
+                else if (tag == TAG_NEUTRAL) vals = neutral;
+                else if (tag == TAG_ILL1 || tag == TAG_ILL2) {
+                    if (type != 3 || count != 1) throw new IOException("illuminant tag type " + type);
+                    byte[] v = new byte[2];
+                    put16(v, 0, 21, le);                             // D65
+                    f.seek(ifd + 2 + o + 8);
+                    f.write(v);
+                    patched++;
+                    continue;
+                } else continue;
+                if ((type != 5 && type != 10) || count != vals.length) {
+                    throw new IOException("colour tag " + tag + " type " + type + " count " + count);
+                }
+                byte[] v = new byte[8 * vals.length];
+                for (int k = 0; k < vals.length; k++) {
+                    long num = Math.round(vals[k] * 10000);
+                    if (type == 5 && num < 0) throw new IOException("negative value in unsigned tag " + tag);
+                    put32(v, 8 * k, num, le);
+                    put32(v, 8 * k + 4, 10000, le);
+                }
+                f.seek(u32(e, o + 8, le));
+                f.write(v);
+                patched++;
+            }
+        }
+        return patched;
+    }
+
+    private static double[][] mul(double[][] a, double[][] b) {
+        double[][] r = new double[3][3];
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                for (int k = 0; k < 3; k++) r[i][j] += a[i][k] * b[k][j];
+        return r;
+    }
+
+    private static double[][] inv(double[][] a) throws IOException {
+        double det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+                - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+                + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+        if (Math.abs(det) < 1e-9) throw new IOException("colour matrix not invertible");
+        double[][] r = new double[3][3];
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 3; j++) {
+                int i1 = (j + 1) % 3, i2 = (j + 2) % 3, j1 = (i + 1) % 3, j2 = (i + 2) % 3;
+                r[i][j] = (a[i1][j1] * a[i2][j2] - a[i1][j2] * a[i2][j1]) / det;
+            }
+        }
+        return r;
+    }
+
+    private static double[] flat(double[][] a) {
+        double[] r = new double[9];
+        for (int i = 0; i < 9; i++) r[i] = a[i / 3][i % 3];
+        return r;
+    }
+
+    /** setColour for the save paths: returns the note for the info file, never throws. */
+    static String colourNote(String path, float[] wb, float[] ccm) {
+        if (wb == null || ccm == null) return null;
+        try {
+            int p = setColour(path, wb, ccm);
+            return "app colour matrix + white balance (" + p + " tags)";
+        } catch (Throwable e) {
+            return "colour matrix NOT set (" + e.getMessage() + ")";
+        }
+    }
+
     private static int entry(byte[] b, int k, int tag, int type, long count, long value, boolean le) {
         entryAt(b, 2 + 12 * k, tag, type, count, value, le);
         return k + 1;

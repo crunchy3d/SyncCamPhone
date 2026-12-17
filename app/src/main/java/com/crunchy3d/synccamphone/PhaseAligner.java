@@ -42,7 +42,7 @@ final class PhaseAligner {
     volatile double noiseNs = Double.NaN;     // (unused since the filter; kept for the log format)
 
     double trigNs() {
-        return TRACK_T_NS;
+        return tol(TRACK_T_NS);
     }
     // segment length for a drift estimate: the segments between the steps are ~2 s now (was 5 s / 50)
     static final double MIN_SEG_S = 1.5;
@@ -153,6 +153,31 @@ final class PhaseAligner {
     volatile int piSteps;
 
     void onFrame(long tMaster, String tag, Ref ref, boolean correct, SyncCamera cam) {
+        // V0.203 dev05: a new frame time (fps change, e.g. 29.8 -> 4 fps) restarts the measurement, the rate of the
+        // pair is converted to the new frame time (4 fps test 2026-12-10: the old per-frame values broke the lock)
+        // V0.203 dev06b: a camera session restart (standby!) starts the sensor at a random phase; the aligner
+        // kept "aligned" with the old frames, error history and CONTROL grid (user 2026-12-10 at 4 fps: no
+        // steady green for 2 min after standby, tens of ms). Now the same full restart as a frame-time change.
+        if (cam != null) {
+            int g = cam.sessionGeneration();
+            if (lastGen != Integer.MIN_VALUE && g != lastGen && nomPeriodNs > 0) {
+                periodChanged(nomPeriodNs, nomPeriodNs, cam);
+                sessionRestarts++;
+            }
+            lastGen = g;
+        }
+        long np = cam != null ? cam.activePeriodNs() : 0;
+        if (np > 0) {
+            if (nomPeriodNs > 0 && Math.abs(np - nomPeriodNs) > 0.01 * nomPeriodNs) periodChanged(nomPeriodNs, np, cam);
+            nomPeriodNs = np;
+        }
+        if (cam != null && cam.expCapNs > 0) {              // dev06d: exposure cap for a big step
+            long fe = cam.frameExposureNs;
+            if (fe > 0 && fe <= cam.expCapNs + 100_000) capFrames++;
+            else capFrames = 0;
+            // not needed any more: back to the normal stream, or aligned without a capped step in flight
+            if (!longFrames() || (aligned && pendingTag == null)) releaseCap(cam);
+        }
         frameE = tMaster != Long.MIN_VALUE && ref != null && ref.period > 0
                 ? wrap(tMaster - ref.t0, ref.period) : Double.NaN;
         frameU = Double.NaN;
@@ -164,12 +189,13 @@ final class PhaseAligner {
         // 2026-11-29: r only from intervals while aligned - dev09: unless the alignment fails for 3 s (Beam Pro:
         // frames 24 us shorter than requested, the steps only cancelled the drift, phase stuck at -300 us)
         if (aligned) unalignedFrames = 0;
-        else if (++unalignedFrames <= UNALIGNED_RATE) rIvN = 0;
+        else if (++unalignedFrames <= scaled(UNALIGNED_RATE, 12)) rIvN = 0;
         if (ref != null && ref.period > 0) refPeriodNs = ref.period;
+        if (longBlock(tag, cam)) return;                // V0.208 dev12: long frames are not timing frames
         curTag = tag;
         measureQ();
         onFrame2(tMaster, tag, ref, correct, cam);
-        if (rateMode && !aligned && unalignedFrames > UNALIGNED_RATE && cam != null) updateTrim(cam);   // dev09
+        if (rateMode && !aligned && unalignedFrames > scaled(UNALIGNED_RATE, 12) && cam != null) updateTrim(cam);   // dev09
         frameQ = piMode ? qUsedNs() : Double.NaN;
         frameOwed = piMode ? owed : Double.NaN;
         frameUf = filtNs;
@@ -189,11 +215,23 @@ final class PhaseAligner {
         emN++;
         double e = emN >= EM_N ? median(em) : e1;
         frameEm = e;
-        if (Math.abs(e) > COARSE_NS) {
+        if (longFrames()) {
+            // dev06: 1 ms (was x7.4 = 7.4 ms: a 1.8 ms AE jump went through the slow P path for 7.5 s), but only
+            // after 3 frames in a row: one or two scattered timestamps must not cause a coarse step
+            if (Math.abs(e) > LONG_COARSE_NS && emN >= EM_N) {
+                if (++bigFrames >= LONG_COARSE_FRAMES) {
+                    bigFrames = 0;
+                    emN = 0;
+                    return false;
+                }
+            } else {
+                bigFrames = 0;
+            }
+        } else if (Math.abs(e) > tol(COARSE_NS)) {
             emN = 0;
             return false;
         }
-        double kp = piKp > 0 ? piKp : 30, ki = piKi > 0 ? piKi : 1000;
+        double kp = kpUsed(piKp > 0 ? piKp : 30), ki = piKi > 0 ? piKi : 1000;
         double uiNew, d;
         if (rateMode) {
             // P + RATE (user 2026-11-28): the phase alone would drift by r per frame; r is measured as the slope
@@ -223,7 +261,7 @@ final class PhaseAligner {
         // 2026-11-29: q locked at 2 lines (28 us on the 7a): all requests were multiples of 28, so every measured
         // step confirmed 28. Every 4th single step asks for half a line: if it lands as half, q is halved by the
         // lower cluster; with the right q it lands as 0 or 1 line and changes nothing.
-        boolean probe = Math.abs(n) == 1 && qManualNs <= 0 && ++stepCount % 4 == 0;
+        boolean probe = Math.abs(n) == 1 && qManualNs <= 0 && !longFrames() && ++stepCount % 4 == 0;   // dev06: q frozen
         if (probe) req = Math.round(n * q / 2);
         String sentTagNow = n != 0 ? cam.requestStep(req) : null;
         if (sentTagNow != null) noteSent(sentTagNow, req, probe);
@@ -259,20 +297,97 @@ final class PhaseAligner {
     private int trimSkip;
     double frameTrim = Double.NaN, frameSlope = Double.NaN;
 
+    // ---- V0.208 dev12 (10 Pro night test #233/#234: SYNC red / green / red for minutes after the long block) ----
+    // The 1 s long frames went into the CONTROL's grid (jumps of -134 / +354 / -440 ms) and into the CAMERA's phase
+    // loop; the CAMERA's rate rRes ran to -626 ppm and was never measured again (limit cycle). Now: frames of a
+    // long block (tags L / LK, test X) are skipped by both phones (the CONTROL's grid fit follows a real shift of the
+    // stream within ~1 s by itself); the CAMERA keeps its rate frozen from the first long frame until LONG_HOLD
+    // frames after the last one, then for LONG_GUARD frames the pair rate may not move more than RATE_GUARD from the
+    // value before the block, else that value is restored and measured afresh.
+    static final int LONG_HOLD = 90, LONG_GUARD = 300;
+    static final double RATE_GUARD = 200e-6;
+    private int longHold, longGuard;
+    private boolean snapValid;
+    private double snapRRes, snapInitRel;
+    private long snapTrim;
+    volatile int longSkipped, rateRestores;             // diagnostics
+
+    static boolean isLongTag(String tag) {
+        return tag != null && (tag.startsWith("L") || tag.startsWith("X"));
+    }
+
+    /** true = a long frame: skipped (no grid, no phase, no rate). Counts the hold / guard frames otherwise. */
+    private boolean longBlock(String tag, SyncCamera cam) {
+        if (isLongTag(tag)) {
+            if (longHold == 0 && longGuard == 0) {
+                snapValid = !Double.isNaN(rRes) || !Double.isNaN(rateInitRel);
+                snapRRes = rRes;
+                snapTrim = trimNs;
+                snapInitRel = rateInitRel;
+            }
+            longHold = scaled(LONG_HOLD, 12);
+            longGuard = 0;
+            longSkipped++;
+            prevLocalNs = Long.MIN_VALUE;               // no interval across the long frame
+            lastIv = Double.NaN;
+            prevTag = null;
+            curTag = tag;
+            frameE = Double.NaN;
+            frameQ = frameOwed = frameUf = frameUi = Double.NaN;
+            return true;
+        }
+        if (longHold > 0 && --longHold == 0) {
+            longGuard = scaled(LONG_GUARD, 40);
+            guardRate(cam);
+        } else if (longGuard > 0) {
+            longGuard--;
+        }
+        return false;
+    }
+
+    /** The pair rate (rRes - trim, relative) more than RATE_GUARD away from the value before the long block:
+     *  back to that value, the rate intervals measured afresh. */
+    private void guardRate(SyncCamera cam) {
+        if (!snapValid || !rateMode) return;
+        double before = !Double.isNaN(snapRRes) ? (snapRRes - snapTrim) / refPeriodNs : snapInitRel;
+        double now = !Double.isNaN(rRes) ? (rRes - trimNs) / refPeriodNs : rateInitRel;
+        if (Double.isNaN(before) || (!Double.isNaN(now) && Math.abs(now - before) <= RATE_GUARD)) return;
+        rRes = snapRRes;
+        trimNs = snapTrim;
+        if (cam != null) cam.setTrim(snapTrim);
+        rateInitRel = snapInitRel;
+        rIvN = 0;
+        trimFrames = 0;
+        trimSkip = 8;
+        emN = 0;
+        owed = 0;
+        rateRestores++;
+    }
+
     private void updateTrim(SyncCamera cam) {
+        if (longHold > 0) return;                       // dev12: frozen during / right after a long block
+        if (longFrames()) {
+            // dev06: the rate of the pair (clock ratio, ppm) does not depend on the frame time; 12 intervals
+            // scattered by ~350 us cannot measure it (dev05: trim 42 us per frame, wrong). Keep the remembered /
+            // 30 fps value (relative), no trim: ~20 ppm = 5 us per frame at 1/4 s, the P part follows it.
+            if (Double.isNaN(rRes)) rRes = Double.isNaN(rateInitRel) ? 0 : rateInitRel * refPeriodNs + trimNs;
+            return;
+        }
         int n = Math.min(rIvN, rIv.length);
         // 2026-11-29: was n >= 15 used at once: r jumped -0.4 / +3.2 / -0.4 / +0.9 us per frame within 2 s at the
         // start. Now 45 intervals, the clock rate limited to +-20 ppm, and the value used follows smoothly.
-        if (n >= 45) {
+        int need = scaled(45, 12);                        // dev05: ~1.5 s (45 frames at 30 fps, 12 at 4 fps)
+        if (n >= need) {
             double pOwn = median(Arrays.copyOf(rIv, n));
             double c1 = Math.max(-100e-6, Math.min(100e-6, clockRate));   // dev10: the clock fit limits it (20/100 ppm)
             double r = pOwn * (1 + c1) - refPeriodNs;
             // 2026-11-29: start from the remembered rate of the pair and follow slowly (~3 s): the first value
             // (-3.3 instead of -0.14 us per frame) ran the phase off by 135 us and q locked at 2 lines
-            if (Double.isNaN(rRes)) rRes = Double.isNaN(rateInitNs) ? r : rateInitNs + trimNs;
-            rRes += (r - rRes) / 90;
+            if (Double.isNaN(rRes)) rRes = Double.isNaN(rateInitRel) ? r : rateInitRel * refPeriodNs + trimNs;
+            rRes += (r - rRes) / scaled(90, 12);
+            if (longGuard > 0) guardRate(cam);            // dev12
         }
-        if (++trimFrames < 45 || Double.isNaN(rRes)) return;
+        if (++trimFrames < need || Double.isNaN(rRes)) return;
         double q = qUsedNs();
         if (Math.abs(rRes) < 0.6 * q) return;           // small residual: the per-frame feed forward does it
         // whole lines only (user 2026-11-28): the camera applies the trim in lines anyway; the exact rest stays
@@ -289,7 +404,8 @@ final class PhaseAligner {
         trimSkip = 8;
     }
     volatile double rateWinS = 30;
-    volatile double rateInitNs = Double.NaN;          // remembered per CONTROL phone (set by the activity)
+    // V0.203 dev05: the rate of the pair RELATIVE to the frame time (was ns per frame: wrong after an fps change)
+    volatile double rateInitRel = Double.NaN;         // remembered per CONTROL phone (set by the activity)
     volatile double rateFitNs = Double.NaN;           // measured (ns per frame); NaN until the window has 10 s
     private double rateStartNs = Double.NaN;          // own period - reference period at the alignment
     static final int LAG = 3;                         // frames from a request to its frame
@@ -299,17 +415,17 @@ final class PhaseAligner {
     private final double[] rT = new double[4096], rP = new double[4096];
     private int rHead, rLen;
     private int rCount;
-    private double refPeriodNs = 33_333_333;
+    volatile double refPeriodNs = 33_333_333;
 
     double rateUsedNs() {
         if (!Double.isNaN(rRes)) return rRes;
         if (trimNs != 0) return 0;
-        if (!Double.isNaN(rateInitNs)) return rateInitNs;
+        if (!Double.isNaN(rateInitRel)) return rateInitRel * refPeriodNs;
         return Double.isNaN(rateStartNs) ? 0 : rateStartNs;
     }
 
     private void rateClear() {
-        if (!Double.isNaN(rRes)) rateInitNs = rRes - trimNs;       // the rate belongs to the pair: keep it
+        if (!Double.isNaN(rRes)) rateInitRel = (rRes - trimNs) / refPeriodNs;   // the rate belongs to the pair: keep it
         rLen = 0;
         rateFitNs = Double.NaN;
         cumLanded = 0;
@@ -396,6 +512,9 @@ final class PhaseAligner {
         ivRing[ivN % ivRing.length] = iv;
         ivN++;
         if (ivN < 15) return;
+        // dev06: q (one sensor line) is the same at every frame time; at long frames the ~250 us scatter of the
+        // intervals hides a 14 us line (dev05: q went 14 -> 42 us): keep the value measured at 30 fps
+        if (longFrames()) return;
         // q from the EFFECT of our own steps (user 2026-11-28): the old estimate from the interval spread took
         // the 7a's timestamp jitter (~5 us) for the line (~14 us) and the camera ignored every request
         if (prevTag == null || !prevTag.startsWith("S")) return;
@@ -481,6 +600,116 @@ final class PhaseAligner {
         return Double.NaN;
     }
 
+    // ---- V0.203 dev05: windows in TIME, not frames (4 fps test 2026-12-10) ----
+    private double nomPeriodNs;                       // the requested frame time of the running stream
+    volatile int periodChanges;                       // diagnostics
+
+    /** A window of base30 frames at ~30 fps scaled to the current frame time (never more than base30, at least
+     *  min): identical to the old constants at >= 29.8 fps, e.g. 30 -> 8 frames at 4 fps. */
+    private int scaled(int base30, int min) {
+        double p = nomPeriodNs > 0 ? nomPeriodNs : refPeriodNs;
+        double s = Math.min(1.0, 33.6e6 / Math.max(1, p));
+        return Math.max(min, Math.min(base30, (int) Math.round(base30 * s)));
+    }
+
+    /** A tolerance set for ~30 fps, scaled up with longer frames (V0.203 dev05, 4 fps test 2026-12-10: the
+     *  timestamps scatter ~250 us per frame at 1/4 s against a few us at 30 fps; 1/4 s: x7.4, e.g. aligned to
+     *  +-150 us = 0.06 % of the exposure). Unchanged at >= 29.8 fps. */
+    private double tol(double ns30) {
+        double p = nomPeriodNs > 0 ? nomPeriodNs : refPeriodNs;
+        return ns30 * Math.max(1.0, p / 33.6e6);
+    }
+
+    // ---- V0.203 dev06: long frames (4 fps test 2026-12-10, dev05 logs) ----
+    static final double LONG_FRAME_NS = 40e6;
+    static final double LONG_COARSE_NS = 1_000_000;   // PI -> coarse step above 1 ms (median of 5) ...
+    static final int LONG_COARSE_FRAMES = 3;          // ... for 3 frames in a row (single frames scatter up to 1.2 ms)
+    static final double DISPLAY_TAU_NS = 4e9;         // the shown phase: average over ~4 s
+    static final long LONG_SHORTEN_MAX_NS = 500_000;  // dev06c/d: larger steps at long frames need the exposure cap
+    static final long CAP_GAP_NS = 5_000_000;         // dev06d: capped exposure = frame - |step| - 5 ms
+    static final int CAP_WAIT_FRAMES = 2;             // frames with the capped exposure before the step
+    static final int CAP_TIMEOUT_FRAMES = 16;         // ~4 s at 4 fps
+    private int capFrames, capSince;
+    private boolean capStep;                          // the step in flight was made under the cap
+
+    private void releaseCap(SyncCamera cam) {
+        if (cam != null && cam.expCapNs != 0) cam.setExposureCap(0);
+        capFrames = 0;
+        capSince = 0;
+        capStep = false;
+    }
+    private int bigFrames;
+    private double shownNs = Double.NaN;
+    private int lastGen = Integer.MIN_VALUE;          // dev06b: camera session generation
+    volatile int sessionRestarts;                     // diagnostics
+
+    /** Frames longer than 40 ms (night stream, 4 fps): timestamps scatter ~250 us per frame. */
+    boolean longFrames() {
+        double p = nomPeriodNs > 0 ? nomPeriodNs : refPeriodNs;
+        return p > LONG_FRAME_NS;
+    }
+
+    /** P gain per frame. dev06: at long frames scaled with the frame time (1/30 per frame at 30 fps took 30
+     *  frames = 7.5 s at 4 fps), but only to ~1/8 per frame at 4 fps: the correction lands 3 frames later and the
+     *  median of 5 adds ~2, a larger gain would ring. Unchanged at 30 fps. */
+    private double kpUsed(double kp) {
+        if (!longFrames()) return kp;
+        double p = nomPeriodNs > 0 ? nomPeriodNs : refPeriodNs;
+        return Math.max(4, kp * 2 * 33.6e6 / p);
+    }
+
+    /** The shown phase (display and status sent to the CONTROL). dev06: at long frames averaged over ~4 s,
+     *  restarted after a coarse step; at 30 fps the 1 s filter as before. */
+    private void updateShown(double raw) {
+        if (!aligned || !longFrames()) {
+            shownNs = Double.NaN;
+            phaseNs = aligned ? filtNs : raw;
+            return;
+        }
+        double p = nomPeriodNs > 0 ? nomPeriodNs : refPeriodNs;
+        double a = Math.min(1.0, p / DISPLAY_TAU_NS);
+        shownNs = Double.isNaN(shownNs) ? filtNs : shownNs + a * (raw - shownNs);
+        phaseNs = shownNs;
+    }
+
+    /** The frame time changed: measure afresh; the pair's rate (relative) and the PI integral follow the new time. */
+    private void periodChanged(double oldP, double newP, SyncCamera cam) {
+        double ratio = newP / oldP;
+        if (!Double.isNaN(rRes)) rateInitRel = (rRes - trimNs) / refPeriodNs;
+        rRes = Double.NaN;
+        trimNs = 0;
+        if (cam != null) cam.setTrim(0);
+        ui *= ratio;
+        rIvN = 0;
+        trimFrames = 0;
+        trimSkip = 8;
+        rLen = 0;
+        rateFitNs = Double.NaN;
+        rateStartNs = Double.NaN;
+        cumLanded = 0;
+        Arrays.fill(lagQ, 0);
+        unalignedFrames = 0;
+        count = 0;
+        pendingTag = null;
+        aligned = false;
+        filtNs = Double.NaN;
+        segCount = 0;
+        driftValid = false;
+        phaseValid = false;
+        ownValid = false;
+        emN = 0;
+        owed = 0;
+        ivN = 0;
+        prevLocalNs = Long.MIN_VALUE;
+        lastIv = Double.NaN;
+        refPeriodNs = newP;
+        releaseCap(cam);                              // dev06d
+        bigFrames = 0;                                // dev06
+        shownNs = Double.NaN;
+        ctrlGrid.reset();
+        periodChanges++;
+    }
+
     private void onFrame2(long tMaster, String tag, Ref ref, boolean correct, SyncCamera cam) {
         boolean stepLanded = false;
         if (pendingTag != null) {
@@ -489,8 +718,10 @@ final class PhaseAligner {
             if (pendingTag.equals(tag)) {
                 pendingTag = null;
                 stepLanded = true;
-            } else if (++pendingFrames > 60) {        // step frame never seen: restart cleanly
+                if (capStep) releaseCap(cam);              // dev06d: the big step is done, normal exposure
+            } else if (++pendingFrames > scaled(60, 8)) {   // step frame never seen: restart cleanly (~2 s)
                 pendingTag = null;
+                if (capStep) releaseCap(cam);
                 count = 0;
                 filtNs = Double.NaN;
                 aligned = false;
@@ -506,7 +737,7 @@ final class PhaseAligner {
             for (int k = 0; k < n; k++) buf[(count - 1 - k) % buf.length] += pendingDelta;
             if (!Double.isNaN(filtNs)) filtNs += pendingDelta;
         }
-        int nf = correct && !aligned ? N_FAST : N;   // fewer frames while aligning (faster start)
+        int nf = correct && !aligned ? scaled(N_FAST, 5) : scaled(N, 8);   // fewer frames while aligning; dev05: ~1 s / 0.33 s
         if (count < nf) {
             phaseValid = false;
             return;
@@ -537,8 +768,8 @@ final class PhaseAligner {
         rawPhaseNs = raw;
         frameU = raw;
         if (Double.isNaN(filtNs)) filtNs = raw;
-        else filtNs += FILTER_A * (raw - filtNs);
-        phaseNs = aligned ? filtNs : raw;
+        else filtNs += (FILTER_A * N / scaled(N, 8)) * (raw - filtNs);   // dev05: time constant ~1 s
+        updateShown(raw);                             // dev06 (was: phaseNs = aligned ? filtNs : raw)
         phaseValid = true;
 
         if (!correct) {
@@ -558,11 +789,13 @@ final class PhaseAligner {
             aligned = false;
             coarseSteps++;
             filtNs = Double.NaN;                      // ui is kept: the rate difference belongs to the pair
-            err = frameE;                             // this frame (the 30-frame median may lag a jump)
+            // this frame (the 30-frame median may lag a jump); dev06: long frames the median of 5 (a single
+            // frame scatters up to 1.2 ms)
+            err = longFrames() && !Double.isNaN(frameEm) ? frameEm : frameE;
             target = 0;
         } else if (!aligned) {
             // (re)aligning on the measured value, straight to 0; then the filter starts there
-            if (Math.abs(raw) <= ALIGN_NS) {
+            if (Math.abs(raw) <= tol(ALIGN_NS)) {
                 aligned = true;
                 // P + rate: first guess of the rate (own period - reference period, both in master time)
                 rateStartNs = ownValid ? ownPeriodNs - ref.period : Double.NaN;
@@ -571,23 +804,49 @@ final class PhaseAligner {
             }
             err = raw;
             target = 0;
-        } else if (Math.abs(filtNs) > COARSE_NS || Math.abs(raw - filtNs) > COARSE_NS) {
+        } else if (Math.abs(filtNs) > tol(COARSE_NS) || Math.abs(raw - filtNs) > tol(COARSE_NS)) {
             aligned = false;                          // a big jump: coarse correction to 0
             coarseSteps++;
             filtNs = Double.NaN;
             err = raw;
             target = 0;
-        } else if (filtNs > TRACK_T_NS) {
+        } else if (filtNs > tol(TRACK_T_NS)) {
             err = filtNs;
-            target = -TRACK_T_NS / 2.0;               // overshoot to the other side
-        } else if (filtNs < -TRACK_T_NS) {
+            target = -tol(TRACK_T_NS) / 2.0;          // overshoot to the other side
+        } else if (filtNs < -tol(TRACK_T_NS)) {
             err = filtNs;
-            target = TRACK_T_NS / 2.0;
+            target = tol(TRACK_T_NS) / 2.0;
         } else {
             return;
         }
         // we are err late (positive) or early: shift all later frames by target - err
         long delta = Math.round(target - err);
+        // dev06c/d (standby tests 2026-12-10, 4 fps): with a 1/4 s exposure the 7a moves its timing by at most
+        // the gap frame time - exposure (~1 ms): a 137 ms frame only cut the exposure (dark frame), a 482 ms
+        // frame came as 499 ms (a whole extra period). With short exposures big steps work (fps switch, 32 ms).
+        // So at long frames: the smaller of the two step directions; if it exceeds the gap, the exposure is
+        // capped first (ISO up, same brightness), the step waits for 2 capped frames, the cap ends after it.
+        if (longFrames() && cam != null) {
+            long p = Math.round(ref.period);
+            if (delta > p / 2) delta -= p;
+            else if (delta < -p / 2) delta += p;
+            if (Math.abs(delta) > LONG_SHORTEN_MAX_NS) {
+                long cap = Math.max(10_000_000L, p - Math.abs(delta) - CAP_GAP_NS);
+                // a new cap only if the current one leaves less than half the safety gap (the measured error
+                // scatters from frame to frame: no restart of the wait for every frame)
+                if (cam.expCapNs == 0 || cam.expCapNs > cap + CAP_GAP_NS / 2) {
+                    cam.setExposureCap(cap);
+                    capFrames = 0;
+                    capSince = 0;
+                }
+                if (++capSince > CAP_TIMEOUT_FRAMES) {      // the capped frames never came: give up this step
+                    releaseCap(cam);
+                    return;
+                }
+                if (capFrames < CAP_WAIT_FRAMES) return;     // counted in onFrame: frames with the capped exposure
+                capStep = true;
+            }
+        }
         String stepTag = cam.requestStep(delta);
         if (stepTag == null) {
             delta += Math.round(ref.period);
@@ -606,6 +865,8 @@ final class PhaseAligner {
                 driftValid = true;
             }
             segCount = 0;
+        } else if (capStep) {
+            releaseCap(cam);                              // dev06d: no step possible now (e.g. photo)
         }
     }
 

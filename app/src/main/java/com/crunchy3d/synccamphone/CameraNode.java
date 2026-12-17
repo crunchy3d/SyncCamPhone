@@ -59,7 +59,9 @@ final class CameraNode {
     private void acceptRef(PhaseAligner.Ref n) {
         PhaseAligner.Ref cur = ref;
         long nowMs = SystemClock.elapsedRealtime();
-        if (n == null || cur == null || gridDiff(cur, n) <= 100_000) {
+        // V0.203 dev05: a new frame time (fps change) is no jump of the grid: used at once
+        if (n == null || cur == null || gridDiff(cur, n) <= 100_000
+                || Math.abs(n.period - cur.period) > 0.01 * cur.period) {
             ref = n;
             pendingRef = null;
             return;
@@ -123,12 +125,23 @@ final class CameraNode {
     volatile boolean keepBurstFrames;
     volatile int jpegQuality = 95;
     volatile int sharpLevel = MergeCore.SHARP_DEFAULT;
+    volatile int lightColour = MergeCore.LIGHT_DEFAULT;  // V0.205 dev05 (STATE 70): astro light colour
+    volatile boolean leveller = true;                    // V0.206 dev01 (STATE 71): the CONTROL's leveller setting
+    volatile boolean levelLine = true, levelDashed = true;   // V0.206 dev05 (STATE 72, 73): the CONTROL's line choice
     volatile int clarityLevel = MergeCore.CLARITY_DEFAULT;
     volatile int astroStopSeq = -1;
+    volatile int longTestSeq = -1;            // V0.208 dev12: +1 from the CONTROL = run the Long-frame test
+    volatile boolean dngCompress = true;      // V0.209 dev01 (#69): lossless compressed DNGs (STATE 78)
+    volatile float previewGain = 1f;          // V0.208 dev12l: the CONTROL's brightening of the live picture
     volatile int nightOut = -1;               // night mode: the user's format (photoFormat is then 3)
     volatile int gpuMode;                     // MergeCore.GPU_NAMES
     volatile int remoteMode;                  // item 20: remote trigger of another camera app
     volatile int lens;                        // the master's lens (Lenses kind)
+    volatile long timerEnd;                   // V0.203 dev11 (STATE 69): the CONTROL's self-timer, master ns
+    volatile boolean jpegLearn;               // V0.203 dev09 (STATE 67/68): JPEG AE learning
+    volatile double jpegKApplied = 1, ownJpegK = 1;
+    volatile boolean burstDng = true;         // V0.203 dev08 (STATE 66): HDR+ / Astro save the merged DNG
+    volatile boolean frontOff;                // V0.110 (STATE 65): the CONTROL hides the front lens from the chips
     volatile boolean fillLost;                // fill lost video frames (STATE 57)
     volatile int syncCtrl;                    // DEVELOPMENT (#46): 0 classic, 1 PI (STATE 58), divisors 59 / 60
     volatile double piKp = 30, piKi = 1000;
@@ -158,6 +171,14 @@ final class CameraNode {
     volatile boolean toneShare;
     volatile int toneSeq = -1;                // the master's rendering of HDR burst #toneSeq
     volatile String toneText;
+    volatile int tone0Seq = -1;               // V0.203 dev17: the early part (before the master's fusion)
+    volatile String tone0Text;
+    volatile long tone0AtNs = Long.MIN_VALUE;   // V0.210 dev07 (#68i-b): first arrival of the early part (master clock)
+    volatile int blackSeq = -1, blackLevel = -1;   // V0.203 dev05: the master's black point of HDR burst #blackSeq
+    // dev04: the CONTROL's "Reset settings" also on the camera phones: this phone's stored CONTROL settings
+    // (prefs "master") are cleared; the activity shows a note when resetCount changes
+    volatile int resetCount;
+    private String lastResetId = "";
     volatile long photoErrNs;
     volatile int recFrames = -1;              // set by the activity, -1 = not recording
 
@@ -300,7 +321,7 @@ final class CameraNode {
 
     private void savePrior(ClockEstimator.Result r, long now) {
         InetAddress m = master;
-        if (m == null) return;
+        if (m == null || App.resetting) return;
         ctx.getSharedPreferences("clock", Context.MODE_PRIVATE).edit()
                 .putLong("a", Double.doubleToLongBits(r.offsetNs))
                 .putLong("b", Double.doubleToLongBits(r.driftPpm * 1e-6))
@@ -362,7 +383,82 @@ final class CameraNode {
         long nowMs = SystemClock.elapsedRealtime();
         if (fit != null && r.windowS >= 60 && nowMs - lastPriorSaveMs > 10_000) {
             savePrior(r, now);
+            saveDrift(r);
             lastPriorSaveMs = nowMs;
+        }
+    }
+
+    // V0.110 dev03 (#47 + #11, user 2026-12-05): the drift per CONTROL phone, kept for good (prefs "drift", key =
+    // the CONTROL's name); the clock fit starts from it at every start (ClockEstimator.savedDrift)
+    private String driftFor = "";
+
+    private void loadDrift(String name) {
+        if (name == null || name.isEmpty() || name.equals(driftFor)) return;
+        driftFor = name;
+        sharedDrift = Double.NaN;
+        android.content.SharedPreferences p = ctx.getSharedPreferences("drift", Context.MODE_PRIVATE);
+        String key = "d_" + name;
+        if (p.contains(key)) {
+            estimator.savedDrift = p.getFloat(key, 0f);
+            logEvent(String.format(java.util.Locale.US, "saved drift for %s: %.3f ppm", name,
+                    estimator.savedDrift / 1e3));
+        } else {
+            estimator.savedDrift = Double.NaN;
+            logEvent("no saved drift for " + name + " (first pairing)");
+        }
+    }
+
+    // dev04 (user 2026-12-05): the value saved is the drift of the last <= 10 min of this session (not the
+    // 120 s fit, which is good only to +-1-2 ppm on a busy Wi-Fi); no averaging over sessions, never aged.
+    // dev06 (user 2026-12-05): a restart, Wi-Fi change or lost contact empties the window, so the pieces (each
+    // connection of >= 60 s) of the last 10 min are combined, weighted by their length (prefs "drift" key
+    // "s_<CONTROL>" = "id:drift:spanS:endWallMs;..."). Nothing in the last 10 min: the last value stays.
+    private static final long PIECES_MS = 600_000;
+    private long lastDriftLogMs;
+    private int pieceResets = -1;
+    private long pieceId;
+    /** dev06: the drift last saved (ns/s, NaN = none this session), sent to the CONTROL in STATUS 43. */
+    volatile double sharedDrift = Double.NaN;
+
+    private void saveDrift(ClockEstimator.Result r) {
+        if (App.resetting || driftFor.isEmpty() || !driftFor.equals(masterName)) return;
+        double d = estimator.longDrift();
+        if (Double.isNaN(d)) return;
+        double span = Math.min(600, estimator.longSpanS());
+        long wall = System.currentTimeMillis();
+        if (estimator.resets != pieceResets) {           // a new connection = a new piece
+            pieceResets = estimator.resets;
+            pieceId = wall;
+        }
+        android.content.SharedPreferences p = ctx.getSharedPreferences("drift", Context.MODE_PRIVATE);
+        StringBuilder keep = new StringBuilder();
+        double sw = span, swd = span * d;
+        int n = 1;
+        for (String piece : p.getString("s_" + driftFor, "").split(";")) {
+            String[] q = piece.split(":");
+            if (q.length < 4) continue;
+            try {
+                long id = Long.parseLong(q[0]), end = Long.parseLong(q[3]);
+                double pd = Double.parseDouble(q[1]), ps = Double.parseDouble(q[2]);
+                if (id == pieceId || end < wall - PIECES_MS || end > wall) continue;
+                keep.append(piece).append(';');
+                sw += ps;
+                swd += ps * pd;
+                n++;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        keep.append(pieceId).append(':').append(String.format(java.util.Locale.US, "%.1f:%.0f", d, span))
+                .append(':').append(wall);
+        double comb = swd / sw;
+        p.edit().putFloat("d_" + driftFor, (float) comb).putString("s_" + driftFor, keep.toString()).apply();
+        sharedDrift = comb;
+        long nowMs = SystemClock.elapsedRealtime();
+        if (nowMs - lastDriftLogMs >= 60_000) {
+            lastDriftLogMs = nowMs;
+            logEvent(String.format(java.util.Locale.US, "drift saved %.3f ppm (%d piece%s of the last 10 min; "
+                    + "this one %.3f ppm over %.0f s; 120 s fit %.3f)", comb / 1e3, n, n == 1 ? "" : "s", d / 1e3,
+                    span, r.driftPpm));
         }
     }
 
@@ -426,12 +522,29 @@ final class CameraNode {
                     estimator.add(t1, t2, t3, t4);
                     lastPongMs = SystemClock.elapsedRealtime();
                     logSample(t1, t2, t3, t4);
+                } else if (SyncNet.TONEB.equals(f[0]) && f.length >= 3) {
+                    blackLevel = Integer.parseInt(f[2]);
+                    blackSeq = Integer.parseInt(f[1]);
                 } else if (SyncNet.TONE.equals(f[0]) && f.length >= 3) {
                     // the payload itself contains '|': everything after the sequence number
                     StringBuilder tb = new StringBuilder();
                     for (int i = 2; i < f.length; i++) tb.append(i > 2 ? "|" : "").append(f[i]);
                     toneText = tb.toString();
                     toneSeq = Integer.parseInt(f[1]);
+                } else if (SyncNet.TONE0.equals(f[0]) && f.length >= 3) {     // V0.203 dev17: the early part
+                    StringBuilder tb = new StringBuilder();
+                    for (int i = 2; i < f.length; i++) tb.append(i > 2 ? "|" : "").append(f[i]);
+                    int sq = Integer.parseInt(f[1]);
+                    if (sq != tone0Seq) tone0AtNs = toMaster(t4);         // #68i-b: the first of the 3 copies
+                    tone0Text = tb.toString();
+                    tone0Seq = sq;
+                } else if (SyncNet.RESET.equals(f[0]) && f.length >= 2) {
+                    if (!f[1].equals(lastResetId)) {      // sent 3x: once is enough
+                        lastResetId = f[1];
+                        ctx.getSharedPreferences("master", Context.MODE_PRIVATE).edit().clear().commit();
+                        logEvent("settings reset by the CONTROL");
+                        resetCount++;
+                    }
                 } else if (SyncNet.STATE.equals(f[0]) && f.length >= SyncNet.STATE_FIELDS) {
                     handleState(f);
                 } else if (SyncNet.BEACON.equals(f[0]) && f.length >= 2) {
@@ -444,6 +557,7 @@ final class CameraNode {
                     }
                     masterName = f[1];
                     masterSource = "beacon";
+                    loadDrift(masterName);
                 }
             } catch (Exception e) {
                 if (!netActive) return;
@@ -501,6 +615,16 @@ final class CameraNode {
                 : MergeCore.SHARP_DEFAULT;
         clarityLevel = f.length > 47 ? Math.max(0, Math.min(MergeCore.CLARITY_AMOUNTS.length - 1,
                 Integer.parseInt(f[47]))) : MergeCore.CLARITY_DEFAULT;
+        lightColour = f.length > 70 ? Math.max(0, Math.min(MergeCore.LIGHT_NAMES.length - 1, Integer.parseInt(f[70])))
+                : MergeCore.LIGHT_DEFAULT;
+        leveller = f.length <= 71 || !"0".equals(f[71]);
+        levelLine = f.length <= 72 || !"0".equals(f[72]);
+        levelDashed = f.length <= 73 || !"0".equals(f[73]);
+        if (f.length > 74) LongCheck.control = f[74];         // V0.208 dev11: the CONTROL's long block landing
+        if (f.length > 75) LongCal.latMax = Integer.parseInt(f[75]);   // V0.208 dev12
+        if (f.length > 76) longTestSeq = Integer.parseInt(f[76]);
+        previewGain = f.length > 77 ? Float.parseFloat(f[77]) : 1f;   // V0.208 dev12l
+        dngCompress = f.length <= 78 || !"0".equals(f[78]);           // V0.209 dev01 (#69)
         if (f.length > 48) astroStopSeq = Integer.parseInt(f[48]);
         nightOut = f.length > 49 ? Integer.parseInt(f[49]) : -1;
         gpuMode = f.length > 50 ? Math.max(0, Math.min(MergeCore.GPU_NAMES.length - 1, Integer.parseInt(f[50]))) : 0;
@@ -522,6 +646,19 @@ final class CameraNode {
         }
         qUs = f.length > 63 ? Double.parseDouble(f[63]) : 0;
         rateWinS = f.length > 64 ? Double.parseDouble(f[64]) : 30;
+        frontOff = f.length > 65 && "1".equals(f[65]);
+        burstDng = f.length <= 66 || "1".equals(f[66]);
+        jpegLearn = f.length > 68 && "1".equals(f[67]);
+        try {
+            timerEnd = f.length > 69 ? Long.parseLong(f[69]) : 0;
+        } catch (NumberFormatException e) {
+            timerEnd = 0;
+        }
+        try {
+            jpegKApplied = f.length > 68 ? Double.parseDouble(f[68]) : 1;
+        } catch (NumberFormatException e) {
+            jpegKApplied = 1;
+        }           // older CONTROL: always (as before)
         lastStateMs = SystemClock.elapsedRealtime();
         Runnable np = onNewPhoto;
         if (np != null && photoSeq != prevPhotoSeq) np.run();
@@ -605,7 +742,12 @@ final class CameraNode {
                 Math.max(maxVid, Downloads.clashVid),
                 aeSeq, Double.isNaN(aeRatio) ? 1.0 : aeRatio, aeLight, aeClip,
                 Float.isNaN(rawDark) ? -1f : rawDark, Float.isNaN(rawMedian) ? -1f : rawMedian, SyncNet.join(awb),
-                lensInUse, focusSeq, focusTapD, focusTapSharp, vidMissing, tsOffsetUs, Downloads.clash);
+                lensInUse, focusSeq, focusTapD, focusTapSharp, vidMissing, tsOffsetUs, Downloads.clash,
+                Double.isNaN(sharedDrift) ? "-" : String.format(java.util.Locale.US, "%.1f", sharedDrift),
+                String.format(java.util.Locale.US, "%.4f", ownJpegK), Leveller.I.statusField(),
+                LongCheck.own,                                    // 46: V0.208 dev11 long block landing
+                LongCal.own == null ? "-" : LongCal.own.field(),    // 47: V0.208 dev12 Long-frame test
+                PhotoBurst.alert.isEmpty() ? "-" : PhotoBurst.alert.replace('|', '^').replace('\n', '^'));  // 48: dev12g
         s.send(new DatagramPacket(out, out.length, m, SyncNet.PORT));
     }
 

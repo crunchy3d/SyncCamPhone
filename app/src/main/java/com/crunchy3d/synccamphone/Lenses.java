@@ -47,6 +47,9 @@ final class Lenses {
         String expectPhysical;
         // dev05: every physical camera with that lens's focal length (its crop modes too: Pixel 10 Pro tele 4 + 6)
         final java.util.Set<String> expectIds = new java.util.HashSet<>();
+        // V0.204 dev02 (fix B): the lens's own full sensor for the RAW stream (HDR+ / Astro / DNG) - the
+        // logical camera's RAW always comes from the main sensor; null = no physical RAW (separate camera)
+        String rawPhys;
         String name;              // dev03: "Left" / "Right" on a phone with a second main camera
 
         String label() {
@@ -94,6 +97,23 @@ final class Lenses {
             if (!Float.isNaN(fq) && Math.abs(fq - f) < 0.1f * f) l.expectIds.add(q);
         }
         l.expectIds.add(pid);
+        // V0.204 dev02: of that lens's sensors the full one (largest area; not a crop mode, e.g. 10 Pro 9 / 6) with RAW
+        float bestA = -1;
+        for (String q : l.expectIds) {
+            CameraCharacteristics qc = cm.getCameraCharacteristics(q);
+            if (!CameraInfo.has(qc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES),
+                    CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW)) continue;
+            android.hardware.camera2.params.StreamConfigurationMap m =
+                    qc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            android.util.Size[] rs = m != null ? m.getOutputSizes(android.graphics.ImageFormat.RAW_SENSOR) : null;
+            if (rs == null || rs.length == 0) continue;
+            float a = area(qc);
+            if (Float.isNaN(a)) a = 0;
+            if (a > bestA) {
+                bestA = a;
+                l.rawPhys = q;
+            }
+        }
     }
 
     private static String syncProblem(CameraCharacteristics c) {

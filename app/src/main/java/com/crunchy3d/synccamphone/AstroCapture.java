@@ -4,7 +4,6 @@ import android.content.Context;
 import android.hardware.camera2.CameraCharacteristics;
 import android.hardware.camera2.CaptureResult;
 import android.hardware.camera2.DngCreator;
-import android.hardware.camera2.TotalCaptureResult;
 import android.media.Image;
 
 import java.io.File;
@@ -47,19 +46,23 @@ final class AstroCapture {
     final LedCapture.Clock clock;
     private final Context ctx;
     private final String name, info;
+    private final String levelNote = Leveller.I.note();   // V0.206 dev01: this phone's level at the start
     private final CameraCharacteristics chars;
     private final PhotoBurst.Results results;
     private final int rotation, aspect, brightness;
     private final ExecutorService writer = Executors.newSingleThreadExecutor();
     private final StringBuilder lines = new StringBuilder();
-    private final List<TotalCaptureResult> res = new ArrayList<>();
+    private final List<CaptureResult> res = new ArrayList<>();
     private final List<File> raws = new ArrayList<>();
     private int written, failed, dropped, w, h;
     private volatile int accepted;
     private String err = "";
+    private volatile String singleNote;       // V0.209 dev01 (#69): compression of the last frame DNG
     volatile String syncNote = "";            // SyncCamera: how the start was synchronised
     volatile boolean syncOk;                  // the spacer was used (start synchronised)
+    volatile boolean saveDng = true;          // V0.203 dev08: "Save DNG" (off = the JPEG only)
     volatile long a0StartMaster = Long.MIN_VALUE, a0ExposureNs;   // first frame: start (master time), exposure
+    volatile String corrKey;                  // V0.205 dev02: the learned start correction used (prefs key)
     // item 8: the lead-in / spacer frames (start in master time, requested and real exposure / duration)
     private final StringBuffer leadLog = new StringBuffer();
 
@@ -163,7 +166,7 @@ final class AstroCapture {
 
     private void write(Image img) {
         long ts = img.getTimestamp();
-        TotalCaptureResult r = null;
+        CaptureResult r = null;
         try {
             // the capture result may come a little after the image
             for (int i = 0; i < 150 && (r = results.get(ts)) == null; i++) Thread.sleep(20);
@@ -187,10 +190,20 @@ final class AstroCapture {
             try (DngCreator dng = new DngCreator(chars, r)) {
                 dng.setOrientation(exifOrientation());
                 dng.setDescription(String.format(Locale.US, App.TITLE + " astro #%d frame %d, %s", seq, k, name));
-                Downloads.Out out = Downloads.open(ctx, file, "image/x-adobe-dng");
-                try (OutputStream os = out.stream) {
+                // V0.209 dev01 (#69): cache file -> lossless compression -> Downloads
+                File stmp = new File(ctx.getCacheDir(), "astro_single.dng");
+                try (OutputStream os = new java.io.FileOutputStream(stmp)) {
                     dng.writeImage(os, img);
                 }
+                float[][] sc = BurstMerger.colourOf(chars, r);         // V0.209 dev02 (#70)
+                if (sc != null) DngPatch.colourNote(stmp.getAbsolutePath(), sc[0], sc[1]);
+                String lj = DngCompress.maybe(stmp.getAbsolutePath());
+                if (lj != null) singleNote = lj;
+                Downloads.Out out = Downloads.open(ctx, file, "image/x-adobe-dng");
+                try (OutputStream os = out.stream) {
+                    java.nio.file.Files.copy(stmp.toPath(), os);
+                }
+                stmp.delete();
             }
             // the raw data for the merge (cache file, row by row)
             w = img.getWidth();
@@ -243,7 +256,7 @@ final class AstroCapture {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         }
-        List<TotalCaptureResult> rs;
+        List<CaptureResult> rs;
         List<File> fs;
         synchronized (res) {
             rs = new ArrayList<>(res);
@@ -274,11 +287,15 @@ final class AstroCapture {
             m.append(lines);
         }
         m.append("reference ").append(ref).append("\nmode Astro\n");
+        if (PhotoBurst.rawSensor != null) m.append("raw_sensor ").append(PhotoBurst.rawSensor).append(" (physical stream)\n");
+        m.append(BurstMerger.lensLines(chars, rs.isEmpty() ? null : rs.get(Math.max(0, Math.min(ref, rs.size() - 1)))));
         m.append("# ").append(syncNote).append(leadLog).append('\n');
+        m.append("# ").append(levelNote).append('\n');                 // V0.206 dev01
         m.append("plan");
         for (int j = 0; j < exp.length; j++) m.append(String.format(Locale.US, " %.3fs/ISO%d", exp[j] / 1e9, iso[j]));
         m.append(String.format(Locale.US, " (%d of %d frames, %d preview frames skipped)%n", written,
                 exp.length, dropped));
+        if (!PhotoBurst.aeNote.isEmpty()) m.append("ae_note ").append(PhotoBurst.ascii(PhotoBurst.aeNote)).append('\n');
         String merged = "";
         if (n >= 1) merged = mergeAndSave(rs, fs, light, expNs, ref, skip, m);
         for (File f : fs) f.delete();
@@ -293,13 +310,14 @@ final class AstroCapture {
         return String.format(Locale.US, "astro #%d: %d of %d frames%s%s", seq, written, exp.length, merged, err);
     }
 
-    private String mergeAndSave(List<TotalCaptureResult> rs, List<File> fs, double[] light, long[] expNs, int ref,
+    private String mergeAndSave(List<CaptureResult> rs, List<File> fs, double[] light, long[] expNs, int ref,
                                 boolean[] skip, StringBuilder meta) {
         int n = rs.size();
-        TotalCaptureResult rr = rs.get(ref);
+        CaptureResult rr = rs.get(ref);
         File dtmp = new File(ctx.getCacheDir(), "astro.dng");
         String dngNote = null, merged;
         byte[] previewJpeg = null;
+        float[][] devColour = null;               // V0.209 dev02 (#70): wb + matrix the develop used
         try {
             BurstMerger mg = new BurstMerger(chars, rr, w, h);
             mg.core.frameExposureNs = expNs;
@@ -319,6 +337,10 @@ final class AstroCapture {
                         if (role != 2) return null;
                         String s = bus.await(seq, TONE_WAIT_MS);
                         return s == null ? null : MergeCore.Tone.decode(s);
+                    }
+
+                    @Override public boolean receives() {             // V0.205 dev05a
+                        return role == 2;
                     }
                 };
             }
@@ -342,6 +364,12 @@ final class AstroCapture {
             };
             float[][] ws = new float[1][];
             float[] mm = mg.core.merge(frames, n, ref, ws, ratio);
+            // dev12g (#7, user 2026-12-15: never a black photo): bad merged data -> no DNG, no JPEG
+            String badM = PhotoBurst.badData(mm);
+            if (badM != null) {
+                PhotoBurst.alert("astro #" + seq + ": merged data bad (" + badM + ") - nothing saved");
+                throw new IllegalStateException("merged data bad (" + badM + ") - nothing saved");
+            }
             // merged RAW, 16 bit (see PhotoBurst)
             try (DngCreator dng = new DngCreator(chars, rr)) {
                 dng.setOrientation(exifOrientation());
@@ -367,7 +395,15 @@ final class AstroCapture {
             }
             int cx = ((w - cw) / 2) & ~1, cy = ((h - ch) / 2) & ~1;
             int[] px = mg.develop(mm, ws[0], cx, cy, cw, ch);
+            devColour = new float[][]{mg.core.wbUsed(), mg.core.ccmUsed()};   // V0.209 dev02 (#70)
             mm = null;
+            double bf = PhotoBurst.blackFraction(px);
+            if (bf >= PhotoBurst.BLACK_FRAC) {           // dev12g (#7): a black photo is not saved (neither JPEG nor DNG)
+                dngNote = null;
+                PhotoBurst.alert("astro #" + seq + ": the photo came out BLACK - not saved");
+                throw new IllegalStateException(String.format(Locale.US,
+                        "the photo came out black (%.1f %% black pixels) - not saved", bf * 100));
+            }
             android.graphics.Bitmap bmp = BurstMerger.toBitmap(px, cw, ch);
             px = null;
             File tmp = new File(ctx.getCacheDir(), "astro.jpg");
@@ -411,7 +447,11 @@ final class AstroCapture {
                     (rt.totalMemory() - rt.freeMemory()) >> 20, rt.maxMemory() >> 20)).append('\n');
             android.util.Log.e(App.NAME, "astro merge failed", e);
         }
-        if (dngNote != null) {
+        if (dngNote != null && saveDng) {
+            if (devColour != null) {                      // V0.209 dev02 (#70): the app's colours
+                String cn = DngPatch.colourNote(dtmp.getAbsolutePath(), devColour[0], devColour[1]);
+                if (cn != null) dngNote += ", " + cn;
+            }
             if (previewJpeg != null) {
                 try {
                     DngPatch.addPreview(dtmp.getAbsolutePath(), previewJpeg);
@@ -420,12 +460,15 @@ final class AstroCapture {
                     err += ", DNG preview: " + e.getMessage();
                 }
             }
+            String lj = DngCompress.maybe(dtmp.getAbsolutePath());   // V0.209 dev01 (#69): last step
+            if (lj != null) dngNote += ", " + lj;
             try {
                 Downloads.Out dout = Downloads.open(ctx, Downloads.mainName("img", seq, "dng"), "image/x-adobe-dng");
                 try (OutputStream os = dout.stream) {
                     java.nio.file.Files.copy(dtmp.toPath(), os);
                 }
                 meta.append("# merged DNG: ").append(dngNote).append('\n');
+                if (singleNote != null) meta.append("# frame DNGs (last one): ").append(singleNote).append('\n');
             } catch (Exception e) {
                 err += ", merged DNG: " + e.getMessage();
             }

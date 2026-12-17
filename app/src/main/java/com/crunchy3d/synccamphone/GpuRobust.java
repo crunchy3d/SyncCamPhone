@@ -33,7 +33,9 @@ final class GpuRobust implements MergeCore.Gpu {
 
     private static final int B_RAW = 0, B_SH = 1, B_FPL = 2, B_CLIP = 3, B_REF = 4, B_SMP = 5, B_OUT = 6,
             B_AUX = 7, B_ACC = 8, B_WS = 9, B_TMP = 10, B_CNT = 11, B_PX = 12, B_DEV = 13, B_SHD = 14, B_SRGB = 15,
-            B_ALN = 16, NB = 17;
+            B_ALN = 16, B_AUX2 = 17, B_DEV2 = 18, B_RMN = 19, B_RVR = 20, NB = 21;   // AUX2 / DEV2: only when split (dev09, Beam Pro)
+    // V0.210 dev16 (#68p): B_RMN / B_RVR (reference 3x3 means / variances) have no binding of their own: bound at
+    // 10 / 11 (TMP / CNT, idle then) only for the reference stats and the robustness
     // planes of the AUX buffer (W2 x H2 floats each)
     // (7..10: MergeCore.GP_REF, GP_G, GP_PREV, GP_CHAIN - the greens of the alignment)
     private static final int P_WE = 0, P_USE = 1, P_GM = 2, P_RV = 3, P_T1 = 4, P_T2 = 5, P_T3 = 6, NP = 11;
@@ -46,15 +48,22 @@ final class GpuRobust implements MergeCore.Gpu {
     private EGLContext ctx = EGL14.EGL_NO_CONTEXT;
     private EGLSurface surf = EGL14.EGL_NO_SURFACE;
     private final int[] buf = new int[NB];
-    private int pPlanes, pSamples, pRob, pErode, pBox, pMin, pUse0, pGreen, pAccInit, pAcc;
-    private int pDiv, pHot, pDen, pRender, pC1, pMed3, pBoxG, pC4, pL1, pL2, pL3, pS1, pS2;
+    private int pPlanes, pSamples, pRob, pRob2, pRStat, pErode, pBox, pMin, pUse0, pGreen, pAccInit, pAcc;
+    private int pDiv, pHot, pDen, pRender, pC1, pMed3, pBoxG, pC4, pL1, pL2, pL3, pS1, pS2, pCBl, pYo, pC4N, pLY, pLB, pLF, pCnD, pCnS, pCnU;
     private int pBelow;
+    private int pMean31;                          // V0.210 dev11 (#68e-f)
     private int pWarm, pBmed, pAddB, pRatio, pCopyP, pDown8, pCoarse, pRefine, pTiles;
     private int shTy = -1, shTx = -1, ty, tx;
     private int usePlane = P_USE;
     private boolean smpMapped;
     private String renderer = "";
     private long maxBlock;
+    // dev09 (Beam Pro, Adreno 710: storage blocks <= 128 MB, AUX 11 planes = 138 MB, develop 3 - 4 planes):
+    // ONLY when the planes do not fit in one block, AUX (planes 0..auxPl-1 | auxPl..) and DEV (devS floats | rest)
+    // are split in two buffers and the shaders rewritten (GlslSplit); other phones: the original programs
+    private boolean split;
+    private int auxPl = NP;
+    private int devS = Integer.MAX_VALUE;
     private int maxCompBlocks;
 
     private GpuRobust(int W, int H, int tile, float[] black, int[] ds) {
@@ -74,10 +83,13 @@ final class GpuRobust implements MergeCore.Gpu {
             long t1 = android.os.SystemClock.elapsedRealtime();
             pPlanes = program(PLANES);
             pSamples = program(SAMPLES);
-            pRob = program(ROB);
+            // dev16b: ROB (the old robustness) no longer used - ROB2 + RSTAT
+            pRob2 = program(ROB2);            // V0.210 dev16 (#68p)
+            pRStat = program(RSTAT);
             pErode = program(ERODE);
             pBox = program(BOX);
             pMin = program(MINP);
+            pMean31 = program(MEAN31);
             pUse0 = program(USE0);
             pGreen = program(GREEN);
             pAccInit = program(ACCINIT);
@@ -95,6 +107,15 @@ final class GpuRobust implements MergeCore.Gpu {
             pL3 = program(LC3);
             pS1 = program(S1);
             pS2 = program(S2);
+            pCBl = program(CBL);
+            pYo = program(YOFF);
+            pC4N = program(C4N);
+            pLY = program(LSY);
+            pLB = program(LSB);
+            pLF = program(LSF);
+            pCnD = program(CND);
+            pCnS = program(CNS);
+            pCnU = program(CNU);
             pWarm = program(WARM);
             pBmed = program(BMED);
             pBelow = program(BBELOW);
@@ -112,9 +133,17 @@ final class GpuRobust implements MergeCore.Gpu {
             alloc(B_FPL, (long) N * 3 * 4);
             alloc(B_CLIP, (long) N * 4);
             alloc(B_REF, (long) N * 3 * 4);
-            alloc(B_SMP, (long) M * 6 * 4);
+            alloc(B_SMP, smpFloats() * 4L);
             alloc(B_OUT, (long) N * 4);
-            alloc(B_AUX, (long) N * NP * 4);
+            allocUnbound(B_RMN, (long) N * 3 * 4);   // #68p
+            allocUnbound(B_RVR, (long) N * 3 * 4);
+            if (split) {
+                alloc(B_AUX, (long) N * auxPl * 4);
+                alloc(B_AUX2, (long) N * (NP - auxPl) * 4);
+                alloc(B_DEV2, 16);
+            } else {
+                alloc(B_AUX, (long) N * NP * 4);
+            }
             alloc(B_ACC, (long) W * H * 4);
             alloc(B_WS, (long) N * 4);
             alloc(B_TMP, (long) W * H * 4);
@@ -159,11 +188,16 @@ final class GpuRobust implements MergeCore.Gpu {
         GLES31.glGetInteger64v(GLES31.GL_MAX_SHADER_STORAGE_BLOCK_SIZE, mb, 0);
         maxBlock = mb[0];
         if (maxBlock > 0 && maxBlock < Math.max((long) W * H * 4, (long) N * NP * 4)) {
-            throw new IllegalStateException("storage block limit " + (maxBlock >> 20) + " MB");
+            auxPl = (int) Math.min(NP - 1, maxBlock / (4L * N));
+            if (maxBlock < (long) W * H * 4 || auxPl < 1 || (long) (NP - auxPl) * N * 4 > maxBlock) {
+                throw new IllegalStateException("storage block limit " + (maxBlock >> 20) + " MB");
+            }
+            split = true;
         }
         int[] iv = new int[1];
         GLES31.glGetIntegerv(GLES31.GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, iv, 0);
-        if (iv[0] < NB) throw new IllegalStateException("only " + iv[0] + " storage bindings");
+        int nbNeed = split ? B_DEV2 + 1 : B_AUX2;
+        if (iv[0] < nbNeed) throw new IllegalStateException("only " + iv[0] + " storage bindings");
         GLES31.glGetIntegerv(GLES31.GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS, iv, 0);
         maxCompBlocks = iv[0];
         if (maxCompBlocks < 5) throw new IllegalStateException("only " + maxCompBlocks + " compute storage blocks");
@@ -190,6 +224,10 @@ final class GpuRobust implements MergeCore.Gpu {
     }
 
     private int program(String src) {
+        if (split) {
+            src = GlslSplit.split(src, "aux", B_AUX2, String.valueOf(auxPl * N), null);
+            src = GlslSplit.split(src, "dev", B_DEV2, "devS", "uniform int devS;\n");
+        }
         java.io.File dir = cacheDir;
         java.io.File f = dir == null ? null : new java.io.File(dir, keyOf(src) + ".bin");
         if (f != null && f.isFile()) {
@@ -268,6 +306,25 @@ final class GpuRobust implements MergeCore.Gpu {
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, b, buf[b]);
     }
 
+    private void allocUnbound(int b, long bytes) {
+        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buf[b]);
+        GLES31.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, (int) bytes, null, GLES31.GL_DYNAMIC_COPY);
+    }
+
+    /** The develop buffer; split (dev09) only when it is larger than a storage block. */
+    private void allocDev(long bytes) {
+        if (!split || bytes <= maxBlock) {
+            alloc(B_DEV, bytes);
+            devS = (int) (bytes / 4);
+            return;
+        }
+        devS = (int) ((maxBlock / 4) & ~3L);
+        long rest = bytes - 4L * devS;
+        if (rest > maxBlock) throw new IllegalStateException("develop buffer " + (bytes >> 20) + " MB > 2 blocks");
+        alloc(B_DEV, 4L * devS);
+        alloc(B_DEV2, rest);
+    }
+
     private static void check(String what) {
         int e = GLES31.glGetError();
         if (e != GLES31.GL_NO_ERROR) throw new IllegalStateException(String.format(Locale.US, "GL error 0x%x at %s", e, what));
@@ -284,6 +341,10 @@ final class GpuRobust implements MergeCore.Gpu {
     }
 
     private void upload(int b, long byteOff, float[] a) {
+        if (split && b == B_AUX && byteOff >= 4L * N * auxPl) {     // dev09: a plane in the second AUX buffer
+            b = B_AUX2;
+            byteOff -= 4L * N * auxPl;
+        }
         GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buf[b]);
         for (int o = 0; o < a.length; o += CHUNK) {
             int n = Math.min(CHUNK, a.length - o);
@@ -311,6 +372,10 @@ final class GpuRobust implements MergeCore.Gpu {
 
     /** Maps (read) a range of buffer b on the given target; unmap with unmap(target). */
     private FloatBuffer map(int target, int b, long off, long bytes) {
+        if (split && b == B_AUX && off >= 4L * N * auxPl) {         // dev09: a plane in the second AUX buffer
+            b = B_AUX2;
+            off -= 4L * N * auxPl;
+        }
         GLES31.glBindBuffer(target, buf[b]);
         ByteBuffer bb = (ByteBuffer) GLES31.glMapBufferRange(target, (int) off, (int) bytes, GLES31.GL_MAP_READ_BIT);
         if (bb == null) throw new IllegalStateException("map failed (" + GLES31.glGetError() + ")");
@@ -334,6 +399,7 @@ final class GpuRobust implements MergeCore.Gpu {
         u(p, "W", W);
         u(p, "W2", W2);
         u(p, "H2", H2);
+        if (split) u(p, "devS", devS);
     }
 
     private void shiftUniforms(int p) {
@@ -408,12 +474,14 @@ final class GpuRobust implements MergeCore.Gpu {
     }
 
     @Override public String info() {
-        return renderer + (maxBlock > 0 ? ", block " + (maxBlock >> 20) + " MB" : "") + ", " + maxCompBlocks + " blocks, "
+        return renderer + (maxBlock > 0 ? ", block " + (maxBlock >> 20) + " MB" : "")
+                + (split ? String.format(Locale.US, ", split (AUX %d+%d planes)", auxPl, NP - auxPl) : "") + ", " + maxCompBlocks + " blocks, "
                 + cachedN + " programs cached, " + compiledN + " compiled (" + startTimes + ")";
     }
 
     @Override public void setReference(float[][] refPl, short[] refRaw, float[] refVar) {
         for (int c = 0; c < 3; c++) upload(B_REF, 4L * N * c, refPl[c]);
+        refStats = false;                         // #68p: computed again at the next weights()
         upload(B_AUX, 4L * N * P_RV, refVar);
         upload(B_RAW, 0, refRaw);
         use(pAccInit);
@@ -638,7 +706,72 @@ final class GpuRobust implements MergeCore.Gpu {
         check("shifts");
     }
 
+    /** V0.210 dev10 (#68e-d): the samples' layout - see SAMPLES. */
+    private long smpFloats() {
+        return 6L * M + 3L * MergeCore.smpGroups(M);
+    }
+
+    // V0.210 dev14 (#68n): GPU program times (synced, summed by name) - "name ms (count)", taken by MergeCore
+    private final java.util.LinkedHashMap<String, long[]> ktimes = new java.util.LinkedHashMap<>();
+    private long ktLast;
+
+    private void ktStart() {
+        if (!MergeCore.GPU_TIMES) return;
+        GLES31.glFinish();
+        ktLast = android.os.SystemClock.elapsedRealtime();
+    }
+
+    private void kt(String name) {
+        if (!MergeCore.GPU_TIMES) return;
+        GLES31.glFinish();
+        long t = android.os.SystemClock.elapsedRealtime();
+        long[] v = ktimes.get(name);
+        if (v == null) ktimes.put(name, v = new long[2]);
+        v[0] += t - ktLast;
+        v[1]++;
+        ktLast = t;
+    }
+
+    // V0.210 dev16 (#68p): reference stats once per merge
+    private boolean refStats;
+
+    private void bindStats(boolean on) {
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 10, buf[on ? B_RMN : B_TMP]);
+        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 11, buf[on ? B_RVR : B_CNT]);
+    }
+
+    private void robRun(int p, double[] bias, boolean doNear, boolean doClipQ, double rS, double rO,
+                        double kS2, double kO2, double RR, float rk) {
+        use(p);
+        u(p, "doNear", doNear ? 1 : 0);
+        u(p, "doClipQ", doClipQ ? 1 : 0);
+        GLES31.glUniform3f(GLES31.glGetUniformLocation(p, "bias"), (float) bias[0], (float) bias[1], (float) bias[2]);
+        u(p, "rS", (float) rS);
+        u(p, "rO", (float) rO);
+        u(p, "kS2", (float) kS2);
+        u(p, "kO2", (float) kO2);
+        u(p, "RR", (float) RR);
+        u(p, "rk", rk);
+        u(p, "ROB_STRUCT", (float) MergeCore.robStruct());
+        u(p, "ROB_LO", (float) MergeCore.robLo());
+        u(p, "ROB_HI", (float) MergeCore.robHi());
+        dispatch2();
+    }
+
+    @Override public String kernelTimes() {
+        StringBuilder b = new StringBuilder();
+        int b0 = b.length();
+        for (java.util.Map.Entry<String, long[]> e : ktimes.entrySet()) {
+            if (b.length() > b0) b.append(", ");
+            b.append(e.getKey()).append(' ').append(e.getValue()[0]);
+            if (e.getValue()[1] > 1) b.append(" (").append(e.getValue()[1]).append("x)");
+        }
+        ktimes.clear();
+        return b.toString();
+    }
+
     @Override public FloatBuffer samples(float rk, float clipG, boolean doNear) {
+        ktStart();
         use(pPlanes);
         shiftUniforms(pPlanes);
         GLES31.glUniform4i(GLES31.glGetUniformLocation(pPlanes, "ds"), ds[0], ds[1], ds[2], ds[3]);
@@ -647,12 +780,14 @@ final class GpuRobust implements MergeCore.Gpu {
         u(pPlanes, "clipG", clipG);
         u(pPlanes, "doNear", doNear ? 1 : 0);
         dispatch2();
+        kt("planes");
         use(pSamples);
         u(pSamples, "M", M);
         GLES31.glDispatchCompute(groups(M, L1), 1, 1);
         barrier();
         check("planes / samples");
-        FloatBuffer m = map(GLES31.GL_SHADER_STORAGE_BUFFER, B_SMP, 0, (long) M * 6 * 4);
+        kt("samples");
+        FloatBuffer m = map(GLES31.GL_SHADER_STORAGE_BUFFER, B_SMP, 0, smpFloats() * 4L);
         smpMapped = true;                         // unmapped by weights() / the next frame
         return m;
     }
@@ -660,31 +795,59 @@ final class GpuRobust implements MergeCore.Gpu {
     @Override public double weights(double[] bias, boolean doNear, boolean doClipQ, double rS, double rO,
                                     double kS2, double kO2, double RR, float rk, boolean oldErode) {
         endSamples();
-        use(pRob);
-        u(pRob, "doNear", doNear ? 1 : 0);
-        u(pRob, "doClipQ", doClipQ ? 1 : 0);
-        GLES31.glUniform3f(GLES31.glGetUniformLocation(pRob, "bias"), (float) bias[0], (float) bias[1], (float) bias[2]);
-        u(pRob, "rS", (float) rS);
-        u(pRob, "rO", (float) rO);
-        u(pRob, "kS2", (float) kS2);
-        u(pRob, "kO2", (float) kO2);
-        u(pRob, "RR", (float) RR);
-        u(pRob, "rk", rk);
-        u(pRob, "ROB_STRUCT", (float) MergeCore.robStruct());
-        u(pRob, "ROB_LO", (float) MergeCore.robLo());
-        u(pRob, "ROB_HI", (float) MergeCore.robHi());
-        dispatch2();
+        ktStart();
+        // V0.210 dev16 (#68p): the reference's 3x3 means / variances once per merge (again after setReference)
+        if (!refStats) {
+            bindStats(true);
+            use(pRStat);
+            dispatch2();
+            bindStats(false);
+            refStats = true;
+            kt("ref stats");
+        }
+        // V0.210 dev16b: the reference stats are used always (dev16/16a: same values as ROB; Mali up to 3 float
+        // steps different in a few quads per 4 M - rounding). The same programs on every phone (user)
+        bindStats(true);
+        robRun(pRob2, bias, doNear, doClipQ, rS, rO, kS2, kO2, RR, rk);
+        bindStats(false);
+        kt("robustness");
         // robustPost: erosion (near clipped parts: the quad's own value), blur, near clipped parts
         // capped by the eroded value
         erode(0, P_T1, true, oldErode);
+        kt("erode");
         gauss(P_T1, P_T2, P_WE, 1);               // MergeCore: gauss(er, 0.7) -> radius 1
+        kt("blur");
         minp(P_WE, P_T1, true);
+        kt("min");
         check("weights");
-        FloatBuffer m = map(GLES31.GL_SHADER_STORAGE_BUFFER, B_AUX, 4L * N * P_WE, 4L * N);
-        double s = 0;
-        for (int i = 0; i < N; i += 31) s += m.get(i);
+        if (MergeCore.GPU_TIMES) GLES31.glFinish();   // #68e: the mean read alone
+        long tm = android.os.SystemClock.elapsedRealtime();
+        // V0.210 dev11 (#68e-f): the GPU copies every 31st weight into the (free) samples buffer - 1/31 of the plane
+        // is mapped; the same values summed in the same order (in double): the same mean
+        final int K = (N + 30) / 31;
+        use(pMean31);
+        u(pMean31, "src", P_WE);
+        u(pMean31, "K", K);
+        GLES31.glDispatchCompute(groups(K, L1), 1, 1);
+        barrier();
+        check("mean31");
+        kt("mean31");
+        FloatBuffer m = map(GLES31.GL_SHADER_STORAGE_BUFFER, B_SMP, 0, 4L * K);
+        float[] v = new float[K];
+        m.get(v, 0, K);
         unmap(GLES31.GL_SHADER_STORAGE_BUFFER);
-        return s / ((N + 30) / 31);
+        double s = 0;
+        for (int k = 0; k < K; k++) s += v[k];
+        meanMs += android.os.SystemClock.elapsedRealtime() - tm;
+        return s / K;
+    }
+
+    private long meanMs;
+
+    @Override public long takeMeanMs() {
+        long v = meanMs;
+        meanMs = 0;
+        return v;
     }
 
     @Override public double[] compareWeights(float[] cpu) {
@@ -736,7 +899,40 @@ final class GpuRobust implements MergeCore.Gpu {
         check("long maps");
     }
 
+    @Override public void readWeights(float[] we, float[] use, float[] use0) {
+        barrier();
+        FloatBuffer m = map(GLES31.GL_SHADER_STORAGE_BUFFER, B_AUX, 4L * N * P_WE, 4L * N);
+        m.get(we);
+        unmap(GLES31.GL_SHADER_STORAGE_BUFFER);
+        if (use != null) {
+            FloatBuffer u = map(GLES31.GL_SHADER_STORAGE_BUFFER, B_AUX, 4L * N * usePlane, 4L * N);
+            u.get(use);
+            unmap(GLES31.GL_SHADER_STORAGE_BUFFER);
+        }
+        if (use0 != null) {                       // the clip ramp before erosion / feather (P_USE keeps it)
+            FloatBuffer u = map(GLES31.GL_SHADER_STORAGE_BUFFER, B_AUX, 4L * N * P_USE, 4L * N);
+            u.get(use0);
+            unmap(GLES31.GL_SHADER_STORAGE_BUFFER);
+        }
+        check("readWeights");
+    }
+
+    @Override public void writeWeights(float[] we) {
+        upload(B_AUX, 4L * N * P_WE, we);
+        barrier();
+        check("writeWeights");
+    }
+
+    @Override public void writeAccumulator(float[] acc, float[] wsum) {
+        endSamples();
+        upload(B_ACC, 0, acc);
+        upload(B_WS, 0, wsum);
+        barrier();
+        check("writeAccumulator");
+    }
+
     @Override public void accumulate(boolean isLong, boolean natK, float rk, double kS, double kO, double kR) {
+        ktStart();
         use(pAcc);
         shiftUniforms(pAcc);
         GLES31.glUniform4f(GLES31.glGetUniformLocation(pAcc, "blk"), black[0], black[1], black[2], black[3]);
@@ -749,6 +945,7 @@ final class GpuRobust implements MergeCore.Gpu {
         u(pAcc, "usePl", usePlane);
         dispatch2();
         check("accumulate");
+        kt("accumulate");
     }
 
     @Override public void readAccumulator(float[] acc, float[] wsum) {
@@ -818,6 +1015,22 @@ final class GpuRobust implements MergeCore.Gpu {
         return new double[]{mx, sum, bad, (double) W * H};
     }
 
+    // ------------------------------------------------------------------ V0.210 dev02 (#68): fusion maps
+
+    /**
+     * The fusion stage of the develop on the GPU (GpuFusion, in this context). The merge-only buffers are freed
+     * first (as beginDevelop does: GPU memory for the planes); the accumulator + AUX stay for the render.
+     */
+    @Override public MergeCore.FusionGpu fusion() {
+        endSamples();
+        for (int b : new int[]{B_RAW, B_FPL, B_CLIP, B_REF, B_SMP, B_OUT, B_TMP, B_RMN, B_RVR}) {
+            GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buf[b]);
+            GLES31.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, 4, null, GLES31.GL_DYNAMIC_COPY);
+        }
+        check("fusion: merge buffers freed");
+        return new GpuFusion(this::program);
+    }
+
     // ------------------------------------------------------------------ develop (item 21, part 2)
 
     private int cw, ch;
@@ -828,12 +1041,12 @@ final class GpuRobust implements MergeCore.Gpu {
         this.ch = ch;
         // the merge-only buffers are freed (GPU memory), the accumulator (-> merged data) and the
         // AUX planes are reused
-        for (int b : new int[]{B_RAW, B_FPL, B_CLIP, B_REF, B_SMP, B_OUT, B_TMP}) {
+        for (int b : new int[]{B_RAW, B_FPL, B_CLIP, B_REF, B_SMP, B_OUT, B_TMP, B_RMN, B_RVR}) {
             GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buf[b]);
             GLES31.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, 4, null, GLES31.GL_DYNAMIC_COPY);
         }
         alloc(B_PX, 4L * cw * ch);
-        alloc(B_DEV, 4L * 3 * cw * ch);
+        allocDev(4L * 3 * cw * ch);
         float[] t = new float[4097];
         for (int i = 0; i <= 4096; i++) {
             double l = i / 4096.0;
@@ -845,6 +1058,14 @@ final class GpuRobust implements MergeCore.Gpu {
         check("develop buffers");
     }
 
+    // V0.205 dev05 astro light colour: tint planes P_LT.. P_LT + 2 (free during the render)
+    private static final int P_LT = 7;
+    private float[] tint;
+
+    @Override public void lightTint(float[] t) {
+        tint = t != null && t.length == 3 * N ? t : null;
+    }
+
     @Override public void render(float[] m, float[] clipQ, float[] gmap, float[] lift, float[] toneRatio, int lw4,
                                  int lh4, float[][] shading, int shCh, float[] ccm, float minGain, float lk, int cx,
                                  int cy, int[] color) {
@@ -853,6 +1074,7 @@ final class GpuRobust implements MergeCore.Gpu {
         upload(B_AUX, 4L * N * P_USE, gmap);
         if (lift != null) upload(B_AUX, 4L * N * P_GM, lift);
         if (toneRatio != null) upload(B_AUX, 4L * N * P_T1, toneRatio);
+        if (tint != null) upload(B_AUX, 4L * N * P_LT, tint);
         int nR = 0, rowLen = 4;
         float[] sh = new float[8];
         if (shading != null && shading.length >= 2) {
@@ -879,6 +1101,7 @@ final class GpuRobust implements MergeCore.Gpu {
         u(pRender, "rowLen", rowLen);
         u(pRender, "demClamp", MergeCore.DEM_CLAMP ? 1 : 0);
         u(pRender, "oldShoulder", MergeCore.OLD_SHOULDER ? 1 : 0);
+        u(pRender, "hasTint", tint != null ? 1 : 0);
         GLES31.glUniform4i(GLES31.glGetUniformLocation(pRender, "colorv"), color[0], color[1], color[2], color[3]);
         GLES31.glUniform1fv(GLES31.glGetUniformLocation(pRender, "ccm"), 9, ccm, 0);
         u(pRender, "minGain", minGain);
@@ -910,7 +1133,30 @@ final class GpuRobust implements MergeCore.Gpu {
         u(p, "ch", ch);
     }
 
+    // #63 step 2 (noise map in the AUX plane P_T3: free during the develop)
+    private boolean hasN;
+    private int ncx, ncy;
+
+    @Override public void noise(float[] n8, int cx, int cy) {
+        hasN = n8 != null && n8.length == N;
+        ncx = cx;
+        ncy = cy;
+        if (hasN) upload(B_AUX, 4L * N * P_T3, n8);
+    }
+
+    private void noiseU(int p) {
+        u(p, "ncx", ncx);
+        u(p, "ncy", ncy);
+        u(p, "noff", N * P_T3);
+    }
+
     @Override public void chroma() {
+        ktStart();
+        if (hasN) {
+            chromaNoise();
+            kt("chroma (noise variant)");
+            return;
+        }
         int w2 = cw / 2, h2 = ch / 2, q = w2 * h2;
         dev2(pC1);                                // cb @0, cr @q
         dispatch(w2, h2);
@@ -931,6 +1177,113 @@ final class GpuRobust implements MergeCore.Gpu {
         u(pC4, "q", q);
         dispatch(cw, ch);
         check("chroma");
+        kt("chroma");
+    }
+
+    /** MergeCore.noiseDenoise on the GPU: base chroma as chroma(), a wide one, blended by the noise; luma sigma filter. */
+    private void chromaNoise() {
+        int w2 = cw / 2, h2 = ch / 2, q = w2 * h2;
+        dev2(pC1);                                // cb @0, cr @q
+        dispatch(w2, h2);
+        use(pMed3);
+        u(pMed3, "pw", w2);
+        u(pMed3, "ph", h2);
+        u(pMed3, "src", 0);
+        u(pMed3, "dst", 2 * q);
+        dispatch(w2, h2);
+        u(pMed3, "src", q);
+        u(pMed3, "dst", 3 * q);
+        dispatch(w2, h2);
+        boxg(2 * q, 0, w2, h2, 0, 2);             // base box5: cb1 -> @4q, cr1 -> @5q
+        boxg(0, 4 * q, w2, h2, 1, 2);
+        boxg(3 * q, q, w2, h2, 0, 2);
+        boxg(q, 5 * q, w2, h2, 1, 2);
+        // wide: CHROMA_NPASSES - 1 more box5 passes -> cbW @0, crW @q (temp @2q, @3q)
+        for (int p = 1; p < MergeCore.CHROMA_NPASSES; p++) {
+            boxg(p == 1 ? 4 * q : 0, 2 * q, w2, h2, 0, 2);
+            boxg(2 * q, 0, w2, h2, 1, 2);
+            boxg(p == 1 ? 5 * q : q, 3 * q, w2, h2, 0, 2);
+            boxg(3 * q, q, w2, h2, 1, 2);
+        }
+        use(pCBl);                                // blend by the noise -> @4q, @5q
+        u(pCBl, "cw", cw);
+        u(pCBl, "ch", ch);
+        u(pCBl, "q", q);
+        u(pCBl, "NLO", MergeCore.CHROMA_NLO);
+        u(pCBl, "NHI", MergeCore.CHROMA_NHI);
+        u(pCBl, "wide", MergeCore.CHROMA_NPASSES > 1 ? 1 : 0);
+        noiseU(pCBl);
+        dispatch(w2, h2);
+        dev2(pYo);                                // luminance @6q (before any change)
+        u(pYo, "off", 6 * q);
+        dispatch(cw, ch);
+        if (MergeCore.COARSE_DN) {                // V0.203 dev17: coarse noise
+            // scratch AFTER the luminance @6q (cw x ch: one row more than 4q when ch is odd - dev17 overwrote
+            // that last row: GPU check #102 diff max 174 in the bottom rows); B_DEV = 3 cw ch floats
+            int sc = 6 * q + cw * ch;
+            coarseDn(4 * q, w2, h2, MergeCore.CN_F / 2, 2, MergeCore.CN_KC, sc);
+            coarseDn(5 * q, w2, h2, MergeCore.CN_F / 2, 2, MergeCore.CN_KC, sc);
+            if (MergeCore.CN_FC2 > 0) {
+                coarseDn(4 * q, w2, h2, MergeCore.CN_FC2 / 2, 2, MergeCore.CN_KC2, sc);
+                coarseDn(5 * q, w2, h2, MergeCore.CN_FC2 / 2, 2, MergeCore.CN_KC2, sc);
+            }
+            coarseDn(6 * q, cw, ch, MergeCore.CN_F, 1, MergeCore.CN_KY, sc);
+            if (MergeCore.CN_F2 > 0) coarseDn(6 * q, cw, ch, MergeCore.CN_F2, 1, MergeCore.CN_KY2, sc);
+        }
+        dev2(pC4N);
+        u(pC4N, "q", q);
+        u(pC4N, "yo", 6 * q);
+        u(pC4N, "NK", MergeCore.LUMA_NK);
+        u(pC4N, "NMIN", MergeCore.LUMA_NMIN);
+        u(pC4N, "NR", MergeCore.LUMA_NR);
+        noiseU(pC4N);
+        dispatch(cw, ch);
+        check("chroma noise");
+    }
+
+    /** MergeCore.coarseDn on plane a (sw x sh; nsc = output px per plane px for the noise map); scratch at s. */
+    private void coarseDn(int a, int sw, int sh, int f, int nsc, float k, int s) {
+        int wq = (sw + f - 1) / f, hq = (sh + f - 1) / f, L = wq * hq;
+        dev2(pCnD);                               // block means @s, noise @s + L
+        u(pCnD, "src", a);
+        u(pCnD, "sw", sw);
+        u(pCnD, "sh", sh);
+        u(pCnD, "f", f);
+        u(pCnD, "dst", s);
+        u(pCnD, "wq", wq);
+        u(pCnD, "hq", hq);
+        u(pCnD, "nsc", nsc);
+        noiseU(pCnD);
+        dispatch(wq, hq);
+        int cur = s;
+        for (int it = 0; it < MergeCore.CN_IT; it++) {   // ping-pong @s + 2L, @s + 3L
+            int dst = s + (2 + it % 2) * L;
+            dev2(pCnS);
+            u(pCnS, "src", cur);
+            u(pCnS, "dst", dst);
+            u(pCnS, "nq", s + L);
+            u(pCnS, "wq", wq);
+            u(pCnS, "hq", hq);
+            u(pCnS, "R", MergeCore.CN_R);
+            u(pCnS, "MINC", MergeCore.CN_MINCNT);
+            u(pCnS, "K", k);
+            dispatch(wq, hq);
+            cur = dst;
+        }
+        dev2(pCnU);
+        u(pCnU, "a", a);
+        u(pCnU, "sw", sw);
+        u(pCnU, "sh", sh);
+        u(pCnU, "f", f);
+        u(pCnU, "q0", s);
+        u(pCnU, "fin", cur);
+        u(pCnU, "wq", wq);
+        u(pCnU, "hq", hq);
+        u(pCnU, "nsc", nsc);
+        u(pCnU, "N0", MergeCore.CN_N0);
+        u(pCnU, "N1", MergeCore.CN_N1);
+        noiseU(pCnU);
+        dispatch(sw, sh);
     }
 
     @Override public void localContrast(float amount, int r, float eps, float clMax) {
@@ -982,8 +1335,104 @@ final class GpuRobust implements MergeCore.Gpu {
         u(pS2, "SDARK", MergeCore.SHARP_DARK);
         u(pS2, "MARGIN", MergeCore.SHARP_MARGIN);
         u(pS2, "oldSharp", MergeCore.OLD_SHARP ? 1 : 0);
+        u(pS2, "hasN", hasN ? 1 : 0);
+        u(pS2, "NK", MergeCore.SHARP_NK);
+        u(pS2, "N0", MergeCore.SHARP_N0);
+        noiseU(pS2);
         dispatch(cw, ch);
         check("sharpen");
+    }
+
+    // #63 lens-correcting sharpening (MergeCore.lensSharpen) on the image after the levels: uploaded,
+    // 3 luminance bands (blurs = 3 box passes as MergeCore.gauss), each cored by the noise and summed
+    // into dev @0, then the limited change applied; the result read back into px.
+    private void boxBlur(int src, int tmp, int dst, int r) {
+        boxg(src, tmp, cw, ch, 0, r);
+        boxg(tmp, dst, cw, ch, 1, r);
+        boxg(dst, tmp, cw, ch, 0, r);
+        boxg(tmp, dst, cw, ch, 1, r);
+        boxg(dst, tmp, cw, ch, 0, r);
+        boxg(tmp, dst, cw, ch, 1, r);
+    }
+
+    private void lensBand(int a, int b, float gain, float bn, boolean first) {
+        dev2(pLB);
+        u(pLB, "oa", a);
+        u(pLB, "ob", b);
+        u(pLB, "first", first ? 1 : 0);
+        u(pLB, "A", gain);
+        u(pLB, "BN", bn);
+        u(pLB, "CK", MergeCore.LS_CK);
+        u(pLB, "NDEF", MergeCore.LS_NDEF);
+        u(pLB, "hasN", hasN ? 1 : 0);
+        noiseU(pLB);
+        dispatch(cw, ch);
+    }
+
+    private String lensTimes = "";
+
+    @Override public String lensTimes() {
+        return lensTimes;
+    }
+
+    @Override public void lensSharpen(int[] px, float k) {
+        long lt0 = android.os.SystemClock.elapsedRealtime();
+        int P = cw * ch;
+        allocDev(16L * P);                        // 4 planes (the develop used 3)
+        GLES31.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, buf[B_PX]);
+        for (int o = 0; o < P; o += CHUNK) {
+            int n = Math.min(CHUNK, P - o);
+            GLES31.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 4 * o, 4 * n, IntBuffer.wrap(px, o, n));
+        }
+        if (MergeCore.GPU_TIMES) GLES31.glFinish();   // V0.210 dev13 (#68k)
+        long lt1 = android.os.SystemClock.elapsedRealtime();
+        float[] sg = MergeCore.LS_SIG;
+        int r1 = Math.max(1, Math.round(sg[0] * 0.8f));
+        int r2 = Math.max(1, Math.round((float) Math.sqrt(sg[1] * sg[1] - sg[0] * sg[0]) * 0.8f));
+        int r3 = Math.max(1, Math.round((float) Math.sqrt(sg[2] * sg[2] - sg[1] * sg[1]) * 0.8f));
+        ktStart();
+        dev2(pLY);                                // y @P
+        u(pLY, "off", P);
+        dispatch(cw, ch);
+        kt("lens: luma");
+        boxBlur(P, 2 * P, 3 * P, r1);             // g1 @3P
+        kt("lens: blur");
+        lensBand(P, 3 * P, MergeCore.LS_GAIN[0], MergeCore.LS_BN[0], true);
+        kt("lens: band");
+        boxBlur(3 * P, 2 * P, P, r2);             // g2 @P
+        kt("lens: blur");
+        lensBand(3 * P, P, MergeCore.LS_GAIN[1], MergeCore.LS_BN[1], false);
+        kt("lens: band");
+        boxBlur(P, 2 * P, 3 * P, r3);             // g3 @3P
+        kt("lens: blur");
+        lensBand(P, 3 * P, MergeCore.LS_GAIN[2], MergeCore.LS_BN[2], false);
+        kt("lens: band");
+        dev2(pLY);                                // y @2P (the neighbour limit: px is written in place)
+        u(pLY, "off", 2 * P);
+        dispatch(cw, ch);
+        kt("lens: luma");
+        dev2(pLF);
+        u(pLF, "oy", 2 * P);
+        u(pLF, "K", k);
+        u(pLF, "N0", MergeCore.LS_N0);
+        u(pLF, "N1", MergeCore.LS_N1);
+        u(pLF, "NMIN", MergeCore.LS_NMIN);
+        u(pLF, "NDEF", MergeCore.LS_NDEF);
+        u(pLF, "MARGIN", MergeCore.LS_MARGIN);
+        u(pLF, "SMAX", MergeCore.SHARP_MAX);
+        u(pLF, "HALO", MergeCore.LS_HALO ? 1 : 0);          // V0.207 dev02 (#123)
+        u(pLF, "HR", MergeCore.LS_HR);
+        u(pLF, "HC", MergeCore.LS_HC);
+        u(pLF, "HMIN", MergeCore.LS_HMIN);
+        u(pLF, "hasN", hasN ? 1 : 0);
+        noiseU(pLF);
+        dispatch(cw, ch);
+        check("lens sharpen");
+        kt("lens: final");
+        if (MergeCore.GPU_TIMES) GLES31.glFinish();
+        long lt2 = android.os.SystemClock.elapsedRealtime();
+        readPixels(px);
+        lensTimes = "upload " + (lt1 - lt0) + ", gpu " + (lt2 - lt1) + ", read " + (android.os.SystemClock.elapsedRealtime() - lt2);
     }
 
     private IntBuffer mapPx() {
@@ -1003,16 +1452,22 @@ final class GpuRobust implements MergeCore.Gpu {
     @Override public double[] comparePixels(int[] cpu) {
         IntBuffer p = mapPx();
         double mx = 0, sum = 0, bad = 0;
+        int im = 0, ga = 0;
         for (int i = 0; i < cw * ch; i++) {
             int a = cpu[i], b = p.get(i);
             int d = Math.max(Math.abs(((a >> 16) & 255) - ((b >> 16) & 255)), Math.max(
                     Math.abs(((a >> 8) & 255) - ((b >> 8) & 255)), Math.abs((a & 255) - (b & 255))));
             sum += d;
-            if (d > mx) mx = d;
+            if (d > mx) {
+                mx = d;
+                im = i;
+                ga = b;
+            }
             if (d > 1) bad++;
         }
         unmap(GLES31.GL_SHADER_STORAGE_BUFFER);
-        return new double[]{mx, sum, bad, (double) cw * ch};
+        // dev17a: where the largest difference is, and both colours (diagnostic)
+        return new double[]{mx, sum, bad, (double) cw * ch, im % cw, im / cw, cpu[im] & 0xFFFFFF, ga & 0xFFFFFF};
     }
 
     @Override public void close() {
@@ -1029,8 +1484,8 @@ final class GpuRobust implements MergeCore.Gpu {
                 try {
                     endSamples();
                     GLES31.glDeleteBuffers(NB, buf, 0);
-                    for (int p : new int[]{pPlanes, pSamples, pRob, pErode, pBox, pMin, pUse0, pGreen, pAccInit, pAcc,
-                            pDiv, pHot, pDen, pRender, pC1, pMed3, pBoxG, pC4, pL1, pL2, pL3, pS1, pS2,
+                    for (int p : new int[]{pPlanes, pSamples, pRob, pRob2, pRStat, pErode, pBox, pMin, pUse0, pGreen, pAccInit, pAcc,
+                            pDiv, pHot, pDen, pRender, pC1, pMed3, pBoxG, pC4, pL1, pL2, pL3, pS1, pS2, pCBl, pYo, pC4N, pLY, pLB, pLF, pCnD, pCnS, pCnU,
                             pBelow, pWarm, pBmed, pAddB, pRatio, pCopyP, pDown8, pCoarse, pRefine, pTiles}) {
                         if (p != 0) GLES31.glDeleteProgram(p);
                     }
@@ -1112,22 +1567,47 @@ final class GpuRobust implements MergeCore.Gpu {
             + "      + rpl[o + yc + xb] + rpl[o + yb + xa] + rpl[o + yb + x] + rpl[o + yb + xb]) / 9.0;\n"
             + "}\n";
 
-    /** 3x3 means at every 7th quad (the bias, MergeCore.robustWeightsCpu). */
+    /**
+     * 3x3 means at every 7th quad (the bias, MergeCore.robustWeightsCpu). V0.210 dev10 (#68e-d): per colour c the
+     * pairs (reference, frame) of quad j at 2 (c M + j); after them (at 6 M) per group of 256 quads the number of
+     * DARK pairs (both < 8) per colour - the CPU reads only the groups with dark pairs (MergeCore.biasOf).
+     */
     private static final String SAMPLES = HEAD
             + "layout(local_size_x = 256) in;\n"
             + "layout(std430, binding = 2) readonly buffer B2 { float fpl[]; };\n"
             + "layout(std430, binding = 4) readonly buffer B4 { float rpl[]; };\n"
             + "layout(std430, binding = 5) writeonly buffer B5 { float smp[]; };\n"
             + "uniform int M;\n"
+            + "shared uint cn[3];\n"
             + M3
             + "void main() {\n"
+            + "  uint l = gl_LocalInvocationID.x;\n"
+            + "  if (l < 3u) cn[l] = 0u;\n"
+            + "  barrier();\n"
             + "  int j = int(gl_GlobalInvocationID.x);\n"
-            + "  if (j >= M) return;\n"
-            + "  int i = 7 * j, qx = i % W2, qy = i / W2;\n"
-            + "  for (int c = 0; c < 3; c++) {\n"
-            + "    smp[j * 6 + 2 * c] = m3(false, c, qx, qy);\n"
-            + "    smp[j * 6 + 2 * c + 1] = m3(true, c, qx, qy);\n"
+            + "  if (j < M) {\n"
+            + "    int i = 7 * j, qx = i % W2, qy = i / W2;\n"
+            + "    for (int c = 0; c < 3; c++) {\n"
+            + "      float a = m3(false, c, qx, qy), b = m3(true, c, qx, qy);\n"
+            + "      smp[(c * M + j) * 2] = a;\n"
+            + "      smp[(c * M + j) * 2 + 1] = b;\n"
+            + "      if (a < 8.0 && b < 8.0) atomicAdd(cn[c], 1u);\n"
+            + "    }\n"
             + "  }\n"
+            + "  barrier();\n"
+            + "  if (l < 3u) smp[6 * M + int(gl_WorkGroupID.x) * 3 + int(l)] = float(cn[l]);\n"
+            + "}\n";
+
+    private static final String V3 = ""
+            + "float v3(int c, int x, int y, float mean) {\n"
+            + "  int o = c * W2 * H2; float s = 0.0;\n"
+            + "  for (int yy = y - 1; yy <= y + 1; yy++) {\n"
+            + "    int ry = clamp(yy, 0, H2 - 1) * W2;\n"
+            + "    for (int xx = x - 1; xx <= x + 1; xx++) {\n"
+            + "      float d = rpl[o + ry + clamp(xx, 0, W2 - 1)] - mean; s += d * d;\n"
+            + "    }\n"
+            + "  }\n"
+            + "  return s / 9.0;\n"
             + "}\n";
 
     /** The per-quad robustness (MergeCore.robustWeightsCpu), + 2 near clipped parts. */
@@ -1139,17 +1619,7 @@ final class GpuRobust implements MergeCore.Gpu {
             + "uniform int doNear, doClipQ;\n"
             + "uniform vec3 bias;\n"
             + "uniform float rS, rO, kS2, kO2, RR, rk, ROB_STRUCT, ROB_LO, ROB_HI;\n"
-            + M3
-            + "float v3(int c, int x, int y, float mean) {\n"
-            + "  int o = c * W2 * H2; float s = 0.0;\n"
-            + "  for (int yy = y - 1; yy <= y + 1; yy++) {\n"
-            + "    int ry = clamp(yy, 0, H2 - 1) * W2;\n"
-            + "    for (int xx = x - 1; xx <= x + 1; xx++) {\n"
-            + "      float d = rpl[o + ry + clamp(xx, 0, W2 - 1)] - mean; s += d * d;\n"
-            + "    }\n"
-            + "  }\n"
-            + "  return s / 9.0;\n"
-            + "}\n"
+            + M3 + V3
             + MAIN2
             + "  bool near = false;\n"
             + "  if (doNear == 1) {\n"
@@ -1169,6 +1639,72 @@ final class GpuRobust implements MergeCore.Gpu {
             + "    float vf = (kS2 * own / RR + kO2) * RR * RR / (rk * rk);\n"
             + "    float vn = (vr + vf) / 9.0;\n"
             + "    float vs = max(0.0, v3(c, x, y, mr) - vr);\n"
+            + "    dsum += d * d / (vn + st * vs);\n"
+            + "  }\n"
+            + "  float dd = sqrt(dsum / 3.0);\n"
+            + "  if (near) {\n"
+            + "    float qsum = 0.0;\n"
+            + "    for (int c = 0; c < 3; c++) {\n"
+            + "      float pr = rpl[c * n + i], pf = fpl[c * n + i];\n"
+            + "      float d = pr - pf - bias[c];\n"
+            + "      float vr = (rS * max(0.0, pr) / RR + rO) * RR * RR;\n"
+            + "      float vf = (kS2 * max(0.0, pf) * rk / RR + kO2) * RR * RR / (rk * rk);\n"
+            + "      qsum += d * d / (vr + vf);\n"
+            + "    }\n"
+            + "    dd = max(dd, sqrt(qsum / 3.0));\n"
+            + "  }\n"
+            + "  rob[i] = clamp((ROB_HI - dd) / (ROB_HI - ROB_LO), 0.0, 1.0) + add;\n"
+            + "}\n";
+
+    /**
+     * V0.210 dev16 (#68p): the reference's 3x3 means and variances (as ROB computes them: M3 / V3) once per merge,
+     * per colour c at c n + i (B_RMN bound at 10, B_RVR at 11).
+     */
+    private static final String RSTAT = HEAD + L2
+            + "layout(std430, binding = 2) readonly buffer B2 { float fpl[]; };\n"
+            + "layout(std430, binding = 4) readonly buffer B4 { float rpl[]; };\n"
+            + "layout(std430, binding = 10) writeonly buffer B10 { float rmn[]; };\n"
+            + "layout(std430, binding = 11) writeonly buffer B11 { float rvr[]; };\n"
+            + M3 + V3
+            + MAIN2
+            + "  for (int c = 0; c < 3; c++) {\n"
+            + "    float mr = m3(false, c, x, y);\n"
+            + "    rmn[c * n + i] = mr;\n"
+            + "    rvr[c * n + i] = v3(c, x, y, mr);\n"
+            + "  }\n"
+            + "}\n";
+
+    /** V0.210 dev16 (#68p): ROB with the reference's means / variances from RSTAT (the same values). */
+    private static final String ROB2 = HEAD + L2
+            + "layout(std430, binding = 2) readonly buffer B2 { float fpl[]; };\n"
+            + "layout(std430, binding = 3) readonly buffer B3 { uint clipm[]; };\n"
+            + "layout(std430, binding = 4) readonly buffer B4 { float rpl[]; };\n"
+            + "layout(std430, binding = 6) writeonly buffer B6 { float rob[]; };\n"
+            + "layout(std430, binding = 10) readonly buffer B10 { float rmn[]; };\n"
+            + "layout(std430, binding = 11) readonly buffer B11 { float rvr[]; };\n"
+            + "uniform int doNear, doClipQ;\n"
+            + "uniform vec3 bias;\n"
+            + "uniform float rS, rO, kS2, kO2, RR, rk, ROB_STRUCT, ROB_LO, ROB_HI;\n"
+            + M3
+            + MAIN2
+            + "  bool near = false;\n"
+            + "  if (doNear == 1) {\n"
+            + "    for (int yy = max(0, y - 2); yy <= min(H2 - 1, y + 2) && !near; yy++)\n"
+            + "      for (int xx = max(0, x - 2); xx <= min(W2 - 1, x + 2); xx++)\n"
+            + "        if (clipm[yy * W2 + xx] != 0u) { near = true; break; }\n"
+            + "  }\n"
+            + "  float add = near ? 2.0 : 0.0;\n"
+            + "  if (doClipQ == 1 && clipm[i] != 0u) { rob[i] = 1.0 + add; return; }\n"
+            + "  float st = near ? 0.0 : ROB_STRUCT;\n"
+            + "  float dsum = 0.0;\n"
+            + "  for (int c = 0; c < 3; c++) {\n"
+            + "    float mr = rmn[c * n + i], mf = m3(true, c, x, y);\n"
+            + "    float d = mr - mf - bias[c];\n"
+            + "    float vr = (rS * max(0.0, mr) / RR + rO) * RR * RR;\n"
+            + "    float own = max(0.0, mf) * rk;\n"
+            + "    float vf = (kS2 * own / RR + kO2) * RR * RR / (rk * rk);\n"
+            + "    float vn = (vr + vf) / 9.0;\n"
+            + "    float vs = max(0.0, rvr[c * n + i] - vr);\n"
             + "    dsum += d * d / (vn + st * vs);\n"
             + "  }\n"
             + "  float dd = sqrt(dsum / 3.0);\n"
@@ -1226,6 +1762,17 @@ final class GpuRobust implements MergeCore.Gpu {
             + MAIN2
             + "  if (nearOnly == 1 && rob[i] < 1.5) return;\n"
             + "  aux[a * n + i] = min(aux[a * n + i], aux[b * n + i]);\n"
+            + "}\n";
+
+    /** V0.210 dev11 (#68e-f): every 31st value of an AUX plane -> smp[k] (the mean weight, GpuRobust.weights). */
+    private static final String MEAN31 = HEAD + AUXB
+            + "layout(local_size_x = 256) in;\n"
+            + "layout(std430, binding = 5) writeonly buffer B5 { float smp[]; };\n"
+            + "uniform int src, K;\n"
+            + "void main() {\n"
+            + "  int k = int(gl_GlobalInvocationID.x);\n"
+            + "  if (k >= K) return;\n"
+            + "  smp[k] = aux[src * W2 * H2 + 31 * k];\n"
             + "}\n";
 
     /** Longer frame: the clip ramp at the aligned position (MergeCore merge loop, u0). */
@@ -1403,7 +1950,7 @@ final class GpuRobust implements MergeCore.Gpu {
             + "layout(std430, binding = 14) readonly buffer B14 { float shd[]; };\n"
             + "layout(std430, binding = 15) readonly buffer B15 { float srgbT[]; };\n"
             + PXB
-            + "uniform int H, cx, cy, cw, ch, hasLift, lw4, lh4, hasShade, shCh, nR, rowLen, demClamp, oldShoulder;\n"
+            + "uniform int H, cx, cy, cw, ch, hasLift, lw4, lh4, hasShade, shCh, nR, rowLen, demClamp, oldShoulder, hasTint;\n"
             + "uniform ivec4 colorv;\nuniform float ccm[9];\nuniform float minGain, lk, DEFR, CDESAT, SAT, SHOULDER, CONTRAST, TONE_MAX;\n"
             + "float at(int y, int x) {\n"
             + "  if (y < 0) y = -y; if (x < 0) x = -x;\n"
@@ -1510,7 +2057,13 @@ final class GpuRobust implements MergeCore.Gpu {
             + "  if (cl > CDESAT) {\n"
             + "    float s = min(1.0, (cl - CDESAT) / (0.95 - CDESAT)), mxc = max(r, max(g, b));\n"
             + "    s = s * s * (3.0 - 2.0 * s);\n"
-            + "    r += (mxc - r) * s; g += (mxc - g) * s; b += (mxc - b) * s;\n"
+            + "    vec3 tn = vec3(1.0);\n"
+            + "    if (hasTint == 1) {\n"
+            + "      float fx = (float(x) + 0.5) / 2.0 - 0.5, fy = (float(y) + 0.5) / 2.0 - 0.5;\n"
+            + "      tn = vec3(bil(" + P_LT + " * n, W2, H2, fx, fy), bil(" + (P_LT + 1) + " * n, W2, H2, fx, fy),\n"
+            + "          bil(" + (P_LT + 2) + " * n, W2, H2, fx, fy));\n"
+            + "    }\n"
+            + "    r += (mxc * tn.r - r) * s; g += (mxc * tn.g - g) * s; b += (mxc * tn.b - b) * s;\n"
             + "  }\n"
             + "  float gn = bil(" + P_USE + " * n, W2, H2, (float(x) + 0.5) / 2.0 - 0.5, (float(y) + 0.5) / 2.0 - 0.5);\n"
             + "  float trv = TONE_MAX > 0.0 ? bil(" + P_T1 + " * n, W2, H2, (float(x) + 0.5) / 2.0 - 0.5, (float(y) + 0.5) / 2.0 - 0.5) : 1.0;\n"
@@ -1613,6 +2166,138 @@ final class GpuRobust implements MergeCore.Gpu {
             + "  px[y * cw + x] = 0xFF000000u | uint(clamp8(nr)) << 16 | uint(clamp8(ng)) << 8 | uint(clamp8(nb));\n"
             + "}\n";
 
+    /** #63 step 2: the noise map (AUX plane at noff, W2 x H2 sensor grid), bilinear at output pixel (x, y). */
+    private static final String NOISEF = ""
+            + "layout(std430, binding = 7) readonly buffer B7 { float aux[]; };\n"
+            + "uniform int ncx, ncy, noff;\n"
+            + "float nAt(int x, int y) {\n"
+            + "  float fx = clamp((float(x + ncx) + 0.5) / 2.0 - 0.5, 0.0, float(W2) - 1.001);\n"
+            + "  float fy = clamp((float(y + ncy) + 0.5) / 2.0 - 0.5, 0.0, float(H2) - 1.001);\n"
+            + "  int x0 = int(fx), y0 = int(fy); float ax = fx - float(x0), ay = fy - float(y0);\n"
+            + "  int k = noff + y0 * W2 + x0;\n"
+            + "  return (aux[k] * (1.0 - ax) + aux[k + 1] * ax) * (1.0 - ay)\n"
+            + "       + (aux[k + W2] * (1.0 - ax) + aux[k + W2 + 1] * ax) * ay;\n"
+            + "}\n";
+
+    /** #63 step 2: base chroma (@4q, @5q) blended with the wide one (@0, @q) by the noise. */
+    private static final String CBL = HEAD + L2F + DEVB + DEVU + NOISEF
+            + "uniform int q, wide;\nuniform float NLO, NHI;\n"
+            + "void main() {\n"
+            + "  int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y), w2 = cw / 2, h2 = ch / 2;\n"
+            + "  if (x >= w2 || y >= h2) return;\n"
+            + "  int i = y * w2 + x;\n"
+            + "  if (wide == 0) return;\n"
+            + "  float t = clamp((nAt(2 * x, 2 * y) - NLO) / (NHI - NLO), 0.0, 1.0);\n"
+            + "  float b1 = dev[4 * q + i], r1 = dev[5 * q + i];\n"
+            + "  dev[4 * q + i] = b1 + t * (dev[i] - b1);\n"
+            + "  dev[5 * q + i] = r1 + t * (dev[q + i] - r1);\n"
+            + "}\n";
+
+    /** V0.203 dev17 #63 coarse noise (MergeCore.coarseDn): f x f block means of plane src (sw x sh) @dst, noise @dst + L. */
+    private static final String CND = HEAD + L2F + DEVB + DEVU + NOISEF
+            + "uniform int src, sw, sh, f, dst, wq, hq, nsc;\n"
+            + "void main() {\n"
+            + "  int qx = int(gl_GlobalInvocationID.x), qy = int(gl_GlobalInvocationID.y);\n"
+            + "  if (qx >= wq || qy >= hq) return;\n"
+            + "  float s = 0.0, sn = 0.0; int c = 0;\n"
+            + "  for (int y = qy * f; y < min(sh, qy * f + f); y++)\n"
+            + "    for (int x = qx * f; x < min(sw, qx * f + f); x++) {\n"
+            + "      s += dev[src + y * sw + x]; sn += nAt(x * nsc, y * nsc); c++;\n"
+            + "    }\n"
+            + "  dev[dst + qy * wq + qx] = s / float(c);\n"
+            + "  dev[dst + wq * hq + qy * wq + qx] = sn / float(c);\n"
+            + "}\n";
+
+    /** coarse noise: one sigma pass (range K x noise @nq, radius R) src -> dst; fewer than MINC similar: 3x3 median. */
+    private static final String CNS = HEAD + L2F + DEVB + DEVU
+            + "uniform int src, dst, nq, wq, hq, R, MINC;\nuniform float K;\n"
+            + "void main() {\n"
+            + "  int qx = int(gl_GlobalInvocationID.x), qy = int(gl_GlobalInvocationID.y);\n"
+            + "  if (qx >= wq || qy >= hq) return;\n"
+            + "  float c0 = dev[src + qy * wq + qx], th = K * dev[nq + qy * wq + qx], s = 0.0; int cnt = 0;\n"
+            + "  for (int dy = -R; dy <= R; dy++) {\n"
+            + "    int ry = clamp(qy + dy, 0, hq - 1) * wq;\n"
+            + "    for (int dx = -R; dx <= R; dx++) {\n"
+            + "      float v = dev[src + ry + clamp(qx + dx, 0, wq - 1)];\n"
+            + "      if (abs(v - c0) <= th) { s += v; cnt++; }\n"
+            + "    }\n"
+            + "  }\n"
+            + "  float o = s / float(cnt);\n"
+            + "  if (cnt < MINC) {\n"
+            + "    float m[9]; int k = 0;\n"
+            + "    for (int dy = -1; dy <= 1; dy++) {\n"
+            + "      int ry = clamp(qy + dy, 0, hq - 1) * wq;\n"
+            + "      for (int dx = -1; dx <= 1; dx++) { m[k] = dev[src + ry + clamp(qx + dx, 0, wq - 1)]; k++; }\n"
+            + "    }\n"
+            + "    for (int i = 1; i < 9; i++) { float v = m[i]; int j = i - 1;\n"
+            + "      while (j >= 0 && m[j] > v) { m[j + 1] = m[j]; j--; }\n"
+            + "      m[j + 1] = v; }\n"
+            + "    o = m[4];\n"
+            + "  }\n"
+            + "  dev[dst + qy * wq + qx] = o;\n"
+            + "}\n";
+
+    /** coarse noise: plane a (sw x sh) += t(noise) x bilinear(filtered @fin - block means @q0). */
+    private static final String CNU = HEAD + L2F + DEVB + DEVU + NOISEF
+            + "uniform int a, sw, sh, f, q0, fin, wq, hq, nsc;\nuniform float N0, N1;\n"
+            + "void main() {\n"
+            + "  int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);\n"
+            + "  if (x >= sw || y >= sh) return;\n"
+            + "  float t = clamp((nAt(x * nsc, y * nsc) - N0) / (N1 - N0), 0.0, 1.0);\n"
+            + "  if (t <= 0.0) return;\n"
+            + "  float fx = min(float(wq) - 1.001, max(0.0, (float(x) + 0.5) / float(f) - 0.5));\n"
+            + "  float fy = min(float(hq) - 1.001, max(0.0, (float(y) + 0.5) / float(f) - 0.5));\n"
+            + "  int x0 = int(fx), y0 = int(fy); float ax = fx - float(x0), ay = fy - float(y0);\n"
+            + "  int k = y0 * wq + x0;\n"
+            + "  float d00 = dev[fin + k] - dev[q0 + k], d01 = dev[fin + k + 1] - dev[q0 + k + 1];\n"
+            + "  float d10 = dev[fin + k + wq] - dev[q0 + k + wq], d11 = dev[fin + k + wq + 1] - dev[q0 + k + wq + 1];\n"
+            + "  dev[a + y * sw + x] += t * ((d00 * (1.0 - ax) + d01 * ax) * (1.0 - ay) + (d10 * (1.0 - ax) + d11 * ax) * ay);\n"
+            + "}\n";
+
+    /** #63 step 2: the luminance at dev offset off. */
+    private static final String YOFF = HEAD + L2F + PXB + DEVB + DEVU + PIX
+            + "uniform int off;\n"
+            + "void main() {\n"
+            + "  int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);\n"
+            + "  if (x >= cw || y >= ch) return;\n"
+            + "  dev[off + y * cw + x] = luma(px[y * cw + x]);\n"
+            + "}\n";
+
+    /** #63 step 2: chroma (@4q, @5q) + luma sigma filter (range NK x noise) from the luminance @yo. */
+    private static final String C4N = HEAD + L2F + PXB + DEVB + DEVU + PIX + NOISEF
+            + "uniform int q, yo, NR;\nuniform float NK, NMIN;\n"
+            + "float bilD(int off, int w, int h, float fx, float fy) {\n"
+            + "  fx = max(0.0, min(float(w) - 1.001, fx)); fy = max(0.0, min(float(h) - 1.001, fy));\n"
+            + "  int x0 = int(fx), y0 = int(fy); float ax = fx - float(x0), ay = fy - float(y0);\n"
+            + "  float a00 = dev[off + y0 * w + x0], a01 = dev[off + y0 * w + x0 + 1];\n"
+            + "  float a10 = dev[off + (y0 + 1) * w + x0], a11 = dev[off + (y0 + 1) * w + x0 + 1];\n"
+            + "  return (a00 * (1.0 - ax) + a01 * ax) * (1.0 - ay) + (a10 * (1.0 - ax) + a11 * ax) * ay;\n"
+            + "}\n"
+            + "void main() {\n"
+            + "  int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y), w2 = cw / 2, h2 = ch / 2;\n"
+            + "  if (x >= cw || y >= ch) return;\n"
+            + "  float c0 = dev[yo + y * cw + x], yy = c0;\n"
+            + "  float n = nAt(x, y);\n"
+            + "  if (n > NMIN) {\n"
+            + "    float th = NK * n, s = 0.0; int cnt = 0;\n"
+            + "    for (int dy = -NR; dy <= NR; dy++) {\n"
+            + "      int ry = clamp(y + dy, 0, ch - 1) * cw;\n"
+            + "      for (int dx = -NR; dx <= NR; dx++) {\n"
+            + "        float v = dev[yo + ry + clamp(x + dx, 0, cw - 1)];\n"
+            + "        if (abs(v - c0) <= th) { s += v; cnt++; }\n"
+            + "      }\n"
+            + "    }\n"
+            + "    float f = min(1.0, (n - NMIN) / NMIN);\n"
+            + "    yy = c0 + f * (s / float(cnt) - c0);\n"
+            + "  }\n"
+            + "  float fx = min(float(w2) - 1.001, max(0.0, (float(x) + 0.5) / 2.0 - 0.5));\n"
+            + "  float fy = min(float(h2) - 1.001, max(0.0, (float(y) + 0.5) / 2.0 - 0.5));\n"
+            + "  float ncb = bilD(4 * q, w2, h2, fx, fy), ncr = bilD(5 * q, w2, h2, fx, fy);\n"
+            + "  float nr = yy + ncr, nb = yy + ncb;\n"
+            + "  float ng = (yy - 0.299 * nr - 0.114 * nb) / 0.587;\n"
+            + "  px[y * cw + x] = 0xFF000000u | uint(clamp8(nr)) << 16 | uint(clamp8(ng)) << 8 | uint(clamp8(nb));\n"
+            + "}\n";
+
     /** localContrast: mean and mean of squares of the luminance per 4x4 block (@0, @L). */
     private static final String LC1 = HEAD + L2F + PXB + DEVB + DEVU + PIX
             + "uniform int lw, lh;\n"
@@ -1677,16 +2362,17 @@ final class GpuRobust implements MergeCore.Gpu {
             + "}\n";
 
     /** sharpen: unsharp mask with the soft threshold and the neighbour limit (blur @2P). */
-    private static final String S2 = HEAD + L2F + PXB + DEVB + DEVU + PIX
-            + "uniform float amount, TH, SMAX, SDARK, MARGIN;\nuniform int oldSharp;\n"
+    private static final String S2 = HEAD + L2F + PXB + DEVB + DEVU + PIX + NOISEF
+            + "uniform float amount, TH, SMAX, SDARK, MARGIN, NK, N0;\nuniform int oldSharp, hasN;\n"
             + "void main() {\n"
             + "  int x = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);\n"
             + "  if (x >= cw || r >= ch) return;\n"
             + "  int P = cw * ch, i = r * cw + x;\n"
             + "  float yi = dev[i], bi = dev[2 * P + i];\n"
             + "  float d = yi - bi, ad = abs(d);\n"
-            + "  if (ad <= TH) return;\n"
-            + "  float s = sign(d) * min(SMAX, (ad - TH) * amount * min(1.0, bi / SDARK));\n"
+            + "  float th = hasN == 1 ? TH + NK * max(0.0, nAt(x, r) - N0) : TH;\n"
+            + "  if (ad <= th) return;\n"
+            + "  float s = sign(d) * min(SMAX, (ad - th) * amount * min(1.0, bi / SDARK));\n"
             + "  if (oldSharp == 0 && r > 0 && r < ch - 1 && x > 0 && x < cw - 1) {\n"
             + "    float mn = 3.0e38, mx = -3.0e38;\n"
             + "    for (int dy = -1; dy <= 1; dy++)\n"
@@ -1701,6 +2387,67 @@ final class GpuRobust implements MergeCore.Gpu {
             + "  }\n"
             + "  uint c = px[i];\n"
             + "  px[i] = addAll(c, s);\n"
+            + "}\n";
+
+    /** lens sharpen: luminance into dev @off. */
+    private static final String LSY = HEAD + L2F + PXB + DEVB + DEVU + PIX
+            + "uniform int off;\n"
+            + "void main() {\n"
+            + "  int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);\n"
+            + "  if (x >= cw || y >= ch) return;\n"
+            + "  dev[off + y * cw + x] = luma(px[y * cw + x]);\n"
+            + "}\n";
+
+    /** lens sharpen: one band (dev @oa - dev @ob), soft coring by the noise, x gain, into the sum @0. */
+    private static final String LSB = HEAD + L2F + DEVB + DEVU + NOISEF
+            + "uniform int oa, ob, first, hasN;\nuniform float A, BN, CK, NDEF;\n"
+            + "void main() {\n"
+            + "  int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);\n"
+            + "  if (x >= cw || y >= ch) return;\n"
+            + "  int i = y * cw + x;\n"
+            + "  float n = hasN == 1 ? max(0.3, nAt(x, y)) : NDEF;\n"
+            + "  float b = dev[oa + i] - dev[ob + i], bb = b * b, t = CK * n * BN;\n"
+            + "  float v = A * b * bb / (bb + t * t + 1.0e-12);\n"
+            + "  dev[i] = first == 1 ? v : dev[i] + v;\n"
+            + "}\n";
+
+    /** lens sharpen: the sum x strength x noise attenuation, limited by the 3x3 neighbours (y @oy), applied. */
+    private static final String LSF = HEAD + L2F + PXB + DEVB + DEVU + PIX + NOISEF
+            + "uniform int oy, hasN, HALO, HR;\nuniform float K, N0, N1, NMIN, NDEF, MARGIN, SMAX, HC, HMIN;\n"
+            + "void main() {\n"
+            + "  int x = int(gl_GlobalInvocationID.x), r = int(gl_GlobalInvocationID.y);\n"
+            + "  if (x >= cw || r >= ch) return;\n"
+            + "  int i = r * cw + x;\n"
+            + "  float n = hasN == 1 ? max(0.3, nAt(x, r)) : NDEF;\n"
+            + "  float att = n <= N0 ? 1.0 : n >= N1 ? NMIN : 1.0 - (1.0 - NMIN) * (n - N0) / (N1 - N0);\n"
+            + "  float s = dev[i] * K * att;\n"
+            + "  if (r > 0 && r < ch - 1 && x > 0 && x < cw - 1) {\n"
+            + "    float mn = 3.0e38, mx = -3.0e38;\n"
+            + "    for (int dy = -1; dy <= 1; dy++)\n"
+            + "      for (int dx = -1; dx <= 1; dx++) {\n"
+            + "        float v = dev[oy + i + dy * cw + dx];\n"
+            + "        mn = min(mn, v); mx = max(mx, v);\n"
+            + "      }\n"
+            + "    float yi = dev[oy + i];\n"
+            + "    s = max(s, min(0.0, mn - MARGIN - yi));\n"
+            + "    s = min(s, max(0.0, mx + MARGIN - yi));\n"
+            + "  }\n"
+            // V0.207 dev02 (#123): halo limiter - the overshoot beyond the (2 HR + 1)^2 range shrinks with that range
+            + "  if (HALO == 1) {\n"
+            + "    float lo = 3.0e38, hi = -3.0e38;\n"
+            + "    for (int yy = max(0, r - HR); yy <= min(ch - 1, r + HR); yy++)\n"
+            + "      for (int xx = max(0, x - HR); xx <= min(cw - 1, x + HR); xx++) {\n"
+            + "        float v = dev[oy + yy * cw + xx];\n"
+            + "        lo = min(lo, v); hi = max(hi, v);\n"
+            + "      }\n"
+            + "    float rg = (hi - lo) / HC, yh = dev[oy + i];\n"
+            + "    float me = max(HMIN, MARGIN / (1.0 + rg * rg));\n"
+            + "    s = max(s, min(0.0, lo - me - yh));\n"
+            + "    s = min(s, max(0.0, hi + me - yh));\n"
+            + "  }\n"
+            + "  s = clamp(s, -SMAX, SMAX);\n"
+            + "  if (s == 0.0) return;\n"
+            + "  px[i] = addAll(px[i], s);\n"
             + "}\n";
 
     // ------------------------------------------------------------------ shaders: pre-steps

@@ -26,9 +26,11 @@ public class TapService extends AccessibilityService {
     // matched on the elements' DESCRIPTION and view ID only - not on the visible text: Blackmagic Camera
     // shows a "SHUTTER" label (the shutter-angle setting) in its top bar, which was clicked instead of the
     // record button (2026-11-20); video apps: "Record" / "Start recording"
+    // V0.205 dev04a (2026-12-12): the new Google Camera shutter is "Take Night Sight photo" / ComposeShutter (old
+    // view id shutter_button, not clickable) - "shutter" anywhere in the label / id, "take ... photo"
     private static final Pattern SHUTTER = Pattern.compile(
-            "(?i).*\\b(shutter|take photo|take picture|capture|record|start recording|auslöser|okidalo"
-                    + "|sprožilec|fotografiraj|snemaj)\\b.*");
+            "(?i).*(shutter|\\btake\\b[\\w ]{0,30}\\b(photo|picture|video)\\b|\\b(capture|record|start recording|auslöser|okidalo"
+                    + "|sprožilec|fotografiraj|snemaj)\\b).*");
     private static final Pattern NOT_SHUTTER = Pattern.compile("(?i).*(setting|menu|mode|option|format).*");
     private static volatile String cachedPkg;   // the app the shutter was looked up in
 
@@ -92,6 +94,8 @@ public class TapService extends AccessibilityService {
     private AccessibilityNodeInfo findShutter(boolean dumpIfMissing) {
         StringBuilder dump = dumpIfMissing ? new StringBuilder() : null;
         List<AccessibilityWindowInfo> ws = getWindows();
+        AccessibilityNodeInfo fallback = null;
+        String fallbackPkg = null;
         for (AccessibilityWindowInfo w : ws) {
             AccessibilityNodeInfo root = w.getRoot();
             if (root == null) continue;
@@ -112,29 +116,42 @@ public class TapService extends AccessibilityService {
                             .append(" | ").append(b.toShortString()).append('\n');
                 }
                 if (SHUTTER.matcher(named).matches() && !NOT_SHUTTER.matcher(named).matches()) {
-                    Rect nb = new Rect();
-                    n.getBoundsInScreen(nb);
-                    cachedPkg = pkg.toString();
-                    getSharedPreferences("remote", MODE_PRIVATE).edit()
-                            .putFloat("x." + cachedPkg, nb.exactCenterX()).putFloat("y." + cachedPkg, nb.exactCenterY()).apply();
-                    // the element itself, or a clickable parent of about its size (not a big container)
-                    AccessibilityNodeInfo c = n;
-                    long area = Math.max(1L, (long) nb.width() * nb.height());
-                    while (c != null && !c.isClickable()) {
-                        c = c.getParent();
-                        if (c != null) {
-                            Rect cb = new Rect();
-                            c.getBoundsInScreen(cb);
-                            if ((long) cb.width() * cb.height() > 4 * area) c = null;
-                        }
+                    if (n.isClickable()) {                   // dev04a: a clickable match wins
+                        Rect nb = new Rect();
+                        n.getBoundsInScreen(nb);
+                        cachedPkg = pkg.toString();
+                        getSharedPreferences("remote", MODE_PRIVATE).edit()
+                                .putFloat("x." + cachedPkg, nb.exactCenterX()).putFloat("y." + cachedPkg, nb.exactCenterY()).apply();
+                        return n;
                     }
-                    return c;                                // null: tap() taps the saved centre
+                    if (fallback == null) {
+                        fallback = n;
+                        fallbackPkg = pkg.toString();
+                    }
                 }
                 for (int i = 0; i < n.getChildCount(); i++) {
                     AccessibilityNodeInfo ch = n.getChild(i);
                     if (ch != null) q.add(ch);
                 }
             }
+        }
+        if (fallback != null) {                      // only a non-clickable match: a clickable parent of its size
+            Rect nb = new Rect();
+            fallback.getBoundsInScreen(nb);
+            cachedPkg = fallbackPkg;
+            getSharedPreferences("remote", MODE_PRIVATE).edit()
+                    .putFloat("x." + cachedPkg, nb.exactCenterX()).putFloat("y." + cachedPkg, nb.exactCenterY()).apply();
+            AccessibilityNodeInfo c = fallback;
+            long area = Math.max(1L, (long) nb.width() * nb.height());
+            while (c != null && !c.isClickable()) {
+                c = c.getParent();
+                if (c != null) {
+                    Rect cb = new Rect();
+                    c.getBoundsInScreen(cb);
+                    if ((long) cb.width() * cb.height() > 4 * area) c = null;
+                }
+            }
+            if (c != null) return c;                 // null: tap() taps the saved centre (dump written below)
         }
         if (dump != null) {
             try {

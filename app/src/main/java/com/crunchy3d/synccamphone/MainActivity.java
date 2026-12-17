@@ -52,8 +52,8 @@ public class MainActivity extends Activity {
         else portraitButtons(inner);
 
         TextView hint = new TextView(this);
-        hint.setText(lensLine() + "\n\nCONTROL phone: turn on the Wi-Fi hotspot in Android settings.\n"
-                + "Camera phones: connect to that hotspot.");
+        hint.setText(lensLine() + "\n\nHotspot on one phone (CONTROL or CAMERA, its Wi-Fi off); "
+                + "the other phones connect to it.");   // V0.211 (user)
         hint.setTextSize(13);
         hint.setPadding(0, dp(land ? 8 : 20), 0, 0);
         inner.addView(hint);

@@ -27,6 +27,8 @@ final class MasterNode {
         String vidMissing = "-";          // item 41: missing video frames of its last recording
         volatile boolean vidMissingNew;
         volatile long tsOffsetUs;         // V0.109: the camera's timestamp offset (STATUS 41)
+        float driftSent = Float.NaN;      // dev06: its saved drift (STATUS 43), last stored here
+        long driftSavedMs = -10_000;
         String clash = "-";               // dev11: last file Android renamed on that phone (STATUS 42)
         volatile boolean clashNew;
         InetAddress address;
@@ -47,6 +49,8 @@ final class MasterNode {
         int aeSeq = -1;
         long aeMs;
         double aeRatio = Double.NaN, aeLight, aeClip;
+        double jpegK = 1;                       // V0.203 dev09 (STATUS 44): its learned JPEG AE correction
+        volatile float level = Float.NaN, pitch = Float.NaN;   // V0.206 dev01 (STATUS 45): its leveller
         float rawDark = Float.NaN, rawMedian = Float.NaN;
         float[] awb;                              // its own AWB gains (r, ge, go, b) or null
         double photoErrUs;
@@ -66,6 +70,7 @@ final class MasterNode {
     }
 
     final Map<String, ClientInfo> clients = new ConcurrentHashMap<>();
+    final Map<String, String> camAlerts = new ConcurrentHashMap<>();   // dev12g: camera id -> STATUS 48 "n^text"
     final ConcurrentLinkedQueue<Point> points = new ConcurrentLinkedQueue<>();
     final ConcurrentLinkedQueue<String> log = new ConcurrentLinkedQueue<>();
 
@@ -107,16 +112,28 @@ final class MasterNode {
     // gave banding and crushed blacks (test 2026-11-14), so it is only an experiment
     volatile int tone = 0;
     volatile boolean keepBurstFrames;          // HDR burst: also save the 8 single DNGs
+    volatile long timerEnd;                    // V0.203 dev11 (STATE 69): self-timer shot, master ns, 0 = none
+    volatile boolean jpegLearn;                // V0.203 dev09 (STATE 67/68): JPEG AE learning
+    volatile double jpegK = 1;
+    volatile boolean burstDng;                 // V0.203 dev08: HDR+ / Astro also save the merged DNG ("Save DNG")
     volatile int jpegQuality = 95;             // PhotoCapture.JPEG_QUALITIES
     volatile int sharpLevel = MergeCore.SHARP_DEFAULT;   // MergeCore.SHARP_NAMES
+    volatile int lightColour = MergeCore.LIGHT_DEFAULT;  // V0.205 dev05 (STATE 70): MergeCore.LIGHT_NAMES, astro
+    volatile boolean leveller = true;                    // V0.206 dev01 (STATE 71): leveller on all phones
+    volatile boolean levelLine = true, levelDashed = true;   // V0.206 dev05 (STATE 72, 73): leveller lines, all phones
     volatile int clarityLevel = MergeCore.CLARITY_DEFAULT;   // MergeCore.CLARITY_NAMES
     volatile int astroStopSeq;                // +1: all phones stop their astro series
+    volatile int longLatMax;                  // V0.208 dev12: largest Long-frame test latency (0 = not all tested)
+    volatile int longTestSeq;                 // V0.208 dev12: +1 = every phone runs its Long-frame test
+    volatile boolean dngCompress = true;      // V0.209 dev01 (#69): SYSTEM "DNG compression" lossless (STATE 78)
+    volatile float previewGain = 1f;          // V0.208 dev12l: brightening of the live picture (linear light, 1 = off)
     // NIGHT MODE of JPEG / RAW (item 19, 2026-11-18): -1, or the user's format, shot as an averaging
     // burst (HDR Auto, noise frames only) because the scene is too dark for one frame at the max ISO
     volatile int nightOut = -1;
     volatile int gpuMode = 1;                 // MergeCore.GPU_NAMES (On; Check = GPU + CPU compared)
     volatile int remoteMode;                  // item 20: 1 = remote trigger of another camera app
     volatile int lens;                        // Lenses kind (0 = main, always at start)
+    volatile boolean frontOff;                // V0.110: SYSTEM "Front lens" hidden - the lens chips skip it (STATE 65)
     volatile boolean fillLost;                // fill lost video frames (encoder repeat), default off
     // DEVELOPMENT (#46): sync controller on the camera phones: 0 = classic (filter + overshoot), 1 = PI
     volatile int syncCtrl;
@@ -164,8 +181,20 @@ final class MasterNode {
 
     private final String name;
     private DatagramSocket socket;
+    // V0.207 dev01 (#64, user 2026-12-13): a CONTROL that is a Wi-Fi CLIENT of a hotspot without internet
+    // (e.g. the CAMERA phone's) keeps mobile data as its default network: its direct replies (PONG, STATE)
+    // to the camera left over LTE (ip route get -> rmnet2) and the camera never synced; broadcasts were fine.
+    // Fix: a send-only socket bound to that Wi-Fi network, used for addresses inside its subnet; everything
+    // else (receiving, beacons, the CONTROL's own hotspot clients) stays on the main socket.
+    volatile android.content.Context appCtx;          // set by the activity before start()
+    private volatile DatagramSocket wifiOut;
+    private volatile android.net.LinkAddress wifiSubnet;
+    private android.net.Network wifiNet;
     private Thread rxThread, beaconThread;
     private volatile boolean runningNet;
+
+    /** dev06: prefs "drift" of this phone (set by the activity), see handleStatus / STATUS 43. */
+    volatile android.content.SharedPreferences driftPrefs;
 
     MasterNode(String name, boolean hasOwnCamera) {
         this.name = name;
@@ -187,6 +216,9 @@ final class MasterNode {
     void stop() {
         runningNet = false;
         if (socket != null) socket.close();
+        DatagramSocket w = wifiOut;
+        wifiOut = null;
+        if (w != null) w.close();
         if (beaconThread != null) beaconThread.interrupt();
     }
 
@@ -263,12 +295,32 @@ final class MasterNode {
      * (HDR burst: ~4 s per burst). At most 15 s, in case a phone missed the photo.
      */
     boolean photoBusy() {
+        return photoBusy(15000);
+    }
+
+    /** dev09: the shutter / time-lapse wait up to 60 s (a slow Night merge took longer than 15 s). */
+    boolean photoBusy(long maxMs) {
         long now = SystemClock.elapsedRealtime();
-        if (now - lastPhotoMs > 15000) return false;
+        if (now - lastPhotoMs > maxMs) return false;
         for (ClientInfo c : clients.values()) {
             if (now - c.lastSeenMs < 5000 && c.photoSeq < photoSeq) return true;
         }
         return false;
+    }
+
+    /** dev02b: which phones photoBusy(maxMs) waits for (for the log), null if none. */
+    String photoBusyReason(long maxMs) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastPhotoMs > maxMs) return null;
+        StringBuilder sb = new StringBuilder();
+        for (ClientInfo c : clients.values()) {
+            if (now - c.lastSeenMs < 5000 && c.photoSeq < photoSeq) {
+                sb.append(sb.length() > 0 ? ", " : "").append(c.name).append(" reports photo ").append(c.photoSeq)
+                        .append(" < ").append(photoSeq).append(String.format(java.util.Locale.US, " (%.1f s after the last photo)",
+                                (now - lastPhotoMs) / 1000.0));
+            }
+        }
+        return sb.length() == 0 ? null : sb.toString();
     }
 
     /** Item 20: a remote photo at master time atNs (all phones press the other app's shutter then). */
@@ -370,18 +422,66 @@ final class MasterNode {
                 effHdrMode(), brightness, natural ? 1 : 0, hdrPlan, toneShare ? 1 : 0, jpegQuality,
                 aeActive ? 1 : 0, aeAllow, standby ? 1 : 0, sharpLevel, clarityLevel, astroStopSeq,
                 photoMode ? nightOut : -1, gpuMode, remoteMode, lens, cbr ? 1 : 0, timelapse, sideWarn.replace('|', '/'), previewW, fillLost ? 1 : 0,
-                syncCtrl, piKp, piKi, uiMinUs, uiMaxUs, qUs, rateWinS);
+                syncCtrl, piKp, piKi, uiMinUs, uiMaxUs, qUs, rateWinS, frontOff ? 1 : 0, burstDng ? 1 : 0,
+                jpegLearn ? 1 : 0, String.format(java.util.Locale.US, "%.4f", jpegK), timerEnd, lightColour, leveller ? 1 : 0,
+                levelLine ? 1 : 0, levelDashed ? 1 : 0, LongCheck.stateField(),   // 74: V0.208 dev11
+                longLatMax, longTestSeq,                                       // 75, 76: V0.208 dev12
+                String.format(java.util.Locale.US, "%.2f", previewGain),        // 77: V0.208 dev12l
+                dngCompress ? 1 : 0);                                           // 78: V0.209 dev01 (#69)
     }
 
     /** The master's rendering of HDR burst #seq -> all cameras (sent 3x: UDP). */
     void sendTone(int seq, String tone) {
-        byte[] out = SyncNet.msg(SyncNet.TONE, seq, tone);
+        sendToCameras(SyncNet.msg(SyncNet.TONE, seq, tone));
+    }
+
+    /** V0.203 dev17: the early part of the rendering (before the master's fusion) -> all cameras (3x). */
+    volatile long tone0SentNs = Long.MIN_VALUE;   // V0.210 dev07 (#68i-b): first copy of the early part sent (master clock)
+
+    void sendToneEarly(int seq, String tone) {
+        tone0SentNs = Long.MIN_VALUE;
+        sendToCameras(SyncNet.msg(SyncNet.TONE0, seq, tone), true);
+    }
+
+    /** V0.203 dev05: the master's black point level of HDR burst #seq -> all cameras (3x). */
+    void sendToneBlack(int seq, int level) {
+        sendToCameras(SyncNet.msg(SyncNet.TONEB, seq, level));
+    }
+
+    private void sendToCameras(byte[] out) {
+        sendToCameras(out, false);
+    }
+
+    private void sendToCameras(byte[] out, boolean early) {
         List<ClientInfo> list = new ArrayList<>(clients.values());
         new Thread(() -> {
             for (int i = 0; i < 3; i++) {
                 for (ClientInfo c : list) {
                     try {
-                        socket.send(new DatagramPacket(out, out.length, c.address, c.port));
+                        out(c.address).send(new DatagramPacket(out, out.length, c.address, c.port));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (early && i == 0) tone0SentNs = SystemClock.elapsedRealtimeNanos();
+                try {
+                    Thread.sleep(20);
+                } catch (InterruptedException e) {
+                    return;
+                }
+            }
+        }).start();
+    }
+
+    /** dev04: "Reset settings" also on the camera phones; returns the number of connected camera phones. */
+    int sendReset() {
+        byte[] out = SyncNet.msg(SyncNet.RESET, Long.toString(System.nanoTime()));
+        List<ClientInfo> list = new ArrayList<>();
+        for (ClientInfo c : clients.values()) if (!c.lost && c.address != null) list.add(c);
+        new Thread(() -> {
+            for (int i = 0; i < 3; i++) {
+                for (ClientInfo c : list) {
+                    try {
+                        out(c.address).send(new DatagramPacket(out, out.length, c.address, c.port));
                     } catch (Exception ignored) {
                     }
                 }
@@ -392,6 +492,7 @@ final class MasterNode {
                 }
             }
         }).start();
+        return list.size();
     }
 
     private void sendStateToAll() {
@@ -399,7 +500,7 @@ final class MasterNode {
         List<ClientInfo> list = new ArrayList<>(clients.values());
         for (ClientInfo c : list) {
             try {
-                socket.send(new DatagramPacket(out, out.length, c.address, c.port));
+                out(c.address).send(new DatagramPacket(out, out.length, c.address, c.port));
             } catch (Exception ignored) {
             }
         }
@@ -421,11 +522,11 @@ final class MasterNode {
                 if (SyncNet.PING.equals(f[0]) && f.length >= 3) {
                     long t3 = SystemClock.elapsedRealtimeNanos();
                     byte[] out = SyncNet.msg(SyncNet.PONG, f[1], f[2], t2, t3);
-                    socket.send(new DatagramPacket(out, out.length, p.getAddress(), p.getPort()));
+                    out(p.getAddress()).send(new DatagramPacket(out, out.length, p.getAddress(), p.getPort()));
                 } else if (SyncNet.STATUS.equals(f[0]) && f.length >= SyncNet.STATUS_FIELDS) {
                     handleStatus(f, p.getAddress(), p.getPort());
                     byte[] out = stateMsg();
-                    socket.send(new DatagramPacket(out, out.length, p.getAddress(), p.getPort()));
+                    out(p.getAddress()).send(new DatagramPacket(out, out.length, p.getAddress(), p.getPort()));
                 }
             } catch (Exception e) {
                 if (!runningNet) return;
@@ -497,6 +598,36 @@ final class MasterNode {
             }
         }
         if (f.length > 36) c.lens = Integer.parseInt(f[36]);
+        if (f.length > 44) {
+            try {
+                c.jpegK = Double.parseDouble(f[44]);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        float[] lv = Leveller.parse(f.length > 45 ? f[45] : null);    // V0.206 dev01
+        if (f.length > 46) LongCheck.cams.put(id, f[46]);              // V0.208 dev11: the camera's long block landing
+        if (f.length > 47) LongCal.cams.put(id, f[47]);                // V0.208 dev12: the camera's Long-frame test
+        if (f.length > 48) camAlerts.put(id, f[48]);                   // V0.208 dev12g: the camera's newest burst problem
+        int np = 0;
+        for (ClientInfo ci : clients.values()) if (!ci.lost) np++;
+        LongCheck.peers = np;
+        c.level = lv[0];
+        c.pitch = lv[1];
+        // dev06: the camera's saved drift vs this CONTROL -> kept here with the opposite sign, under the camera's
+        // name: if the two phones swap roles, the new CAMERA (this phone) starts from it (CameraNode.loadDrift)
+        android.content.SharedPreferences dp = driftPrefs;
+        if (f.length > 43 && !"-".equals(f[43]) && dp != null && !App.resetting && c.name != null && !c.name.isEmpty()) {
+            try {
+                float d = Float.parseFloat(f[43]);
+                long nowMs = android.os.SystemClock.elapsedRealtime();
+                if (d != c.driftSent && nowMs - c.driftSavedMs >= 10_000) {
+                    dp.edit().putFloat("d_" + c.name, -d).apply();
+                    c.driftSent = d;
+                    c.driftSavedMs = nowMs;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
         if (f.length > 41) {
             try {
                 c.tsOffsetUs = Long.parseLong(f[41]);
@@ -543,8 +674,44 @@ final class MasterNode {
         }
     }
 
+    /** dev01 (#64): the socket for a direct message to this address. */
+    private DatagramSocket out(InetAddress to) {
+        DatagramSocket w = wifiOut;
+        android.net.LinkAddress sub = wifiSubnet;
+        return w != null && sub != null && SyncNet.inSubnet(sub, to) ? w : socket;
+    }
+
+    /** dev01 (#64): (re)creates the Wi-Fi send socket when the Wi-Fi client network changes (beacon thread). */
+    private void refreshWifiOut() {
+        android.content.Context c = appCtx;
+        if (c == null) return;
+        android.net.Network n = SyncNet.wifiNetwork(c);
+        android.net.LinkAddress sub = n == null ? null : SyncNet.ipv4Subnet(c, n);
+        if (java.util.Objects.equals(n, wifiNet) && java.util.Objects.equals(sub, wifiSubnet)) return;
+        DatagramSocket old = wifiOut;
+        wifiOut = null;
+        wifiSubnet = null;
+        wifiNet = n;
+        if (old != null) old.close();
+        if (n == null || sub == null) {
+            log.add("Wi-Fi client network: none (direct messages on the default route)");
+            return;
+        }
+        try {
+            DatagramSocket w = new DatagramSocket(null);
+            w.bind(new InetSocketAddress(0));
+            n.bindSocket(w);
+            wifiOut = w;
+            wifiSubnet = sub;
+            log.add("Wi-Fi client network " + sub + ": direct messages bound to it");
+        } catch (Exception e) {
+            log.add("Wi-Fi send socket failed: " + e.getMessage());
+        }
+    }
+
     private void beaconLoop() {
         while (runningNet) {
+            refreshWifiOut();                                // dev01 (#64)
             // (only a MONO camera phone: a MASTER-only phone has no side and counts as MONO too, but it
             // must announce itself - the Beam Pro as master-only was never found, 2026-11-22)
             if (Downloads.side == Downloads.SIDE_MONO && hasOwnCamera) {

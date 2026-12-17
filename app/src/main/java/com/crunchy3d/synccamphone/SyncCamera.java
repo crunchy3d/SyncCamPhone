@@ -60,6 +60,12 @@ final class SyncCamera {
         // lens (Lenses): camera ID + zoom ratio (< 1 = ultra-wide inside a logical camera)
         String cameraId = "0";
         float zoom = 1f;
+        // V0.204 dev02 (fix B): RAW stream from this physical sensor of the logical camera (wide / tele lens),
+        // null = the logical camera's RAW (= main sensor)
+        String rawPhysId;
+        // V0.204 dev03b: the selected lens's kind (Lenses.MAIN / WIDE / TELE ...): distortion is corrected only
+        // for the ultra-wide (not part of sameSession: a lens change always changes cameraId / zoom / rawPhysId)
+        int lensKind = -1;
 
         Settings(long periodNs, long exposureNs, int iso, int videoHeight, boolean photoMode, int photoFormat,
                  boolean appJpeg, int tone) {
@@ -94,12 +100,17 @@ final class SyncCamera {
         boolean sameSession(Settings o) {
             return o != null && o.periodNs == periodNs && o.videoHeight == videoHeight && o.photoMode == photoMode
                     && o.analysis == analysis && o.cameraId.equals(cameraId) && o.zoom == zoom
+                    && java.util.Objects.equals(o.rawPhysId, rawPhysId)
                     && (!photoMode || (o.photoFormat == photoFormat && o.appJpeg == appJpeg));
         }
     }
 
     private final CameraManager cm;
     private final String cameraId;
+
+    String cameraId() {
+        return cameraId;
+    }
     private final TextureView view;
     private final FrameListener listener;
 
@@ -109,6 +120,9 @@ final class SyncCamera {
     private final Handler analysisHandler;
     volatile Analyzer analyzer;
     private CameraCharacteristics chars;
+    // V0.204 dev02: characteristics of the sensor delivering the RAW stream (= chars unless a physical RAW stream)
+    private CameraCharacteristics rawChars;
+    private volatile String rawPhysInUse;     // the physical RAW sensor of the running session, or null
     private CameraDevice device;
     private CameraCaptureSession session;
     private Surface surface;
@@ -155,6 +169,7 @@ final class SyncCamera {
     /** Start of an astro series this long after the press (the tap must not shake the phone). */
     static final long ASTRO_DELAY_NS = 2_000_000_000L;
     volatile boolean keepBurstFrames;         // also save the 8 single DNGs (PC comparison)
+    volatile boolean burstDng = true;         // V0.203 dev08: HDR+ / Astro save the merged DNG ("Save DNG")
     // HDR plan of the next burst (from the master's state): mode (PhotoBurst.MODE_*), longer frames
     volatile int hdrMode = PhotoBurst.MODE_AUTO;
     volatile int nightOut = -1;               // night mode of JPEG / RAW: which files the burst saves
@@ -168,6 +183,33 @@ final class SyncCamera {
         void publish(int seq, String tone);
 
         String await(int seq, long timeoutMs);
+
+        /** V0.203 dev17: the early part (master: send before its fusion). */
+        default void publishEarly(int seq, String tone) {
+        }
+
+        /** V0.203 dev17: camera - "E" + early part, or the full Tone (older master), or null. */
+        default String awaitEarly(int seq, long timeoutMs) {
+            return await(seq, timeoutMs);
+        }
+
+        /** V0.203 dev05: the master's black point level (master: send; camera: wait, -1 = none). */
+        default void publishBlack(int seq, int level) {
+        }
+
+        default int awaitBlack(int seq, long timeoutMs) {
+            return -1;
+        }
+
+        /** V0.210 dev07 (#68i-b): now in the master's clock (ns), MIN_VALUE = unknown. */
+        default long masterNowNs() {
+            return Long.MIN_VALUE;
+        }
+
+        /** V0.210 dev07 (#68i-b): master - when the early part left; camera - when it arrived (master clock, ns). */
+        default long earlyNetNs() {
+            return Long.MIN_VALUE;
+        }
     }
 
     volatile ToneBus toneBus;
@@ -315,30 +357,57 @@ final class SyncCamera {
                 photoHandler.post(() -> startAstro(ctx, name, info, seq, targetMaster, clock, rot, aspect));
                 return;
             }
+            // dev02b: the HDR+ long block is requested HERE, straight on the camera thread (#144: through the photo
+            // queue the CONTROL's request came at T + 5.2 periods, the CAMERA's at T + 2.8 -> 2 frames apart)
+            final long[] longAt = {0};
+            final long pressLocal = nowLocal;
+            final int mdNow = hdrMode;
+            final long[] peNow = mdNow == PhotoBurst.MODE_SINGLE ? new long[0] : resolveLong(planExp, ab);
+            final int[] piNow = mdNow == PhotoBurst.MODE_SINGLE ? new int[0] : planIso;
+            final boolean plusLongNow = mdNow == PhotoBurst.MODE_PLUS && hasLong(peNow, ab) && rawReader != null
+                    && !burstBusy();
+            final int subSlot = LongCal.submitSlot();                // dev12: S0 + latMax - own latency
+            if (plusLongNow) {
+                stepHoldUntilNs = nowLocal + 20_000_000_000L;        // dev11: released when the burst is complete
+                submitPlusLong(Math.min(ab.exposureNs, ab.periodNs - EXPOSURE_MARGIN_NS), ab.iso, peNow, piNow,
+                        targetMaster, clock, ab.periodNs, longAt, subSlot);
+            }
             photoHandler.post(() -> {
+                final long burstLocal = SystemClock.elapsedRealtimeNanos();
                 if (rawReader == null || burst != null || burstWriting || astro != null) {
                     photoStatus = "burst #" + seq + ": " + (rawReader == null ? "no RAW stream" : "busy");
+                    if (rawReader == null) photoFailed(seq);
                     return;
                 }
-                final int md = hdrMode;
-                final long[] pe = md == PhotoBurst.MODE_SINGLE ? new long[0] : planExp;
-                final int[] pi = md == PhotoBurst.MODE_SINGLE ? new int[0] : planIso;
+                final int md = mdNow;
+                // V0.207 dev06 (L1): "-k" = a long frame of k stream periods -> this phone's exposure (dev02b: resolved
+                // at the press, the same arrays as the requests)
+                final long[] pe = peNow;
+                final boolean plusLong = plusLongNow;
+                final int[] pi = piNow;
                 StringBuilder pl = new StringBuilder();
                 for (int j = 0; j < pe.length; j++) pl.append(String.format(Locale.US, " + 1/%.0f s ISO %d", 1e9 / pe[j], pi[j]));
                 PhotoBurst b = new PhotoBurst(ctx, name, info + ", " + rawSize + ", " + PhotoBurst.MODES[md] + pl + ", " + focusInfo(),
-                        seq, targetMaster, ab.periodNs, clock, chars, burstResults, rot, aspect, md, pe, pi, natural);
+                        seq, targetMaster, ab.periodNs, clock, rawCh(), burstResults, rot, aspect, md, pe, pi, natural);
                 b.brightness = brightness;
                 b.outFormat = nightOut;
-                b.keepFrames = keepBurstFrames;
+                b.keepFrames = keepBurstFrames || plusLong;   // dev06 (L1): the frames for the bench
+                b.dngOut = burstDng;
                 b.toneBus = toneBus;
                 b.toneRole = toneRole;
                 b.shortExpNs = Math.min(ab.exposureNs, ab.periodNs - EXPOSURE_MARGIN_NS);
                 b.shortIso = ab.iso;
+                b.longSubmitRef = longAt;                   // dev02b: requested at the press (above)
+                b.longSubmitSlot = subSlot;                 // dev12
+                b.pressLocalNs = pressLocal;
+                b.burstLocalNs = burstLocal;
                 b.takeFromRing(ring);
                 burst = b;
                 burstUi = b;
                 burstUiDoneMs = 0;
-                if (pe.length > 0) {
+                if (plusLong) {
+                    // (requested above)
+                } else if (pe.length > 0) {
                     // the longer frames: RAW only (the preview keeps its brightness), same frame duration
                     // (the timing grid is not disturbed), queued right after the press, the whole plan
                     // repeated so that every phone gets a matching frame in the agreed slots
@@ -366,6 +435,7 @@ final class SyncCamera {
                         }
                     }, waitMs);
                 }
+                if (LATENCY_PROBE) startLatencyProbe(ctx, seq, targetMaster, clock, ab.periodNs);
                 photoStatus = "burst #" + seq + "...";
                 checkBurst(b);
             });
@@ -376,11 +446,17 @@ final class SyncCamera {
             if (a != null && a.photoMode && a.jpeg() && jpegReader == null && yuvReader == null
                     && rawReader == null && jpegStalls) {
                 photoStatus = "photo #" + seq + ": camera JPEG stalls - Settings > Advanced > Photo JPEG: app";
+                photoFailed(seq);
+                return;
+            }
+            if (photo != null) {                          // dev09: was reported as "not in photo mode"
+                photoStatus = "photo #" + seq + ": busy (previous photo still being saved)";
                 return;
             }
             if (a == null || !a.photoMode || (jpegReader == null && rawReader == null && yuvReader == null)
-                    || session == null || photo != null) {
+                    || session == null) {
                 photoStatus = "photo #" + seq + ": not in photo mode";
+                photoFailed(seq);
                 return;
             }
             photoRotation = rotationFor(deviceDegrees);
@@ -388,7 +464,7 @@ final class SyncCamera {
                     + ", " + PhotoCapture.FORMATS[a.photoFormat] + (yuvReader != null ? " (in-app JPEG)" : "")
                     + "\n" + wbInfo() + "\n" + focusInfo(),
                     seq, targetMaster, clock, aspect);
-            photo.setRaw(chars, photoRotation);
+            photo.setRaw(rawCh(), photoRotation);
             photoWindow = true;
             photoStatus = "photo #" + seq + "...";
             try {
@@ -415,19 +491,29 @@ final class SyncCamera {
             return;
         }
         MergeCore.nightLook = false;
+        MergeCore.plusMode = false;
         long[] pe = planExp;
         int[] pi = planIso;
         if (pe.length == 0) {
             photoStatus = "astro #" + seq + ": no plan (press AE first)";
             return;
         }
-        Range<Long> er = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
-        Range<Integer> ir = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+        Range<Long> er = rawCh().get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+        Range<Integer> ir = rawCh().get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
         long[] e = new long[pe.length];
         int[] s = new int[pe.length];
         StringBuilder pl = new StringBuilder();
+        // V0.205 dev04 (item 2, timing test D: a 16 s frame + 50 ms was cut to the camera's 16.033 s frame limit, the
+        // closed loop could not change it): exposure <= max frame duration - frame pad - loop range
+        Long maxFd = rawCh().get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION);
+        long expCap = maxFd != null && maxFd > 1_000_000_000L ? maxFd - ASTRO_FRAME_PAD_NS - ASTRO_LOOP_MAX_NS : Long.MAX_VALUE;
+        String capNote = "";
         for (int j = 0; j < pe.length; j++) {
             e[j] = er != null ? Math.max(er.getLower(), Math.min(er.getUpper(), pe[j])) : pe[j];
+            if (e[j] > expCap) {
+                capNote = String.format(Locale.US, " (exposures capped at %.3f s: frame limit %.3f s)", expCap / 1e9, maxFd / 1e9);
+                e[j] = expCap;
+            }
             s[j] = ir != null ? Math.max(ir.getLower(), Math.min(ir.getUpper(), pi[j])) : pi[j];
             pl.append(String.format(Locale.US, " %.3gs/%d", e[j] / 1e9, s[j]));
         }
@@ -445,15 +531,28 @@ final class SyncCamera {
         long start = targetMaster + ASTRO_DELAY_NS;
         final long syncT = start + ASTRO_SYNC_NS;
         // (target in the info file = T: "master-target_us" of the first frame = its start error)
-        AstroCapture as = new AstroCapture(ctx, name, info + ", " + rawSize + ", Astro" + pl, seq, syncT, e, s,
-                clock, chars, burstResults, rot, aspect, brightness);
+        AstroCapture as = new AstroCapture(ctx, name, info + ", " + rawSize + ", Astro" + pl + capNote, seq, syncT, e, s,
+                clock, rawCh(), burstResults, rot, aspect, brightness);
         as.onComplete = () -> photoHandler.post(() -> completeAstro(as));
         as.toneBus = toneBus;
         as.toneRole = toneRole;
+        as.saveDng = burstDng;
         astroSubmitNs = 0;
         astro = as;
         astroUiDoneMs = 0;
         astroUi = as;
+        // V0.205 dev04 (item 1, #115: with the 1/4 s Astro focusing preview the lead frames started 0.65 s later
+        // -> spacer 0.54 s, outside the measured rule, first frames 1.8 / 2.0 s late): during the wait the preview
+        // runs 1/30 s frames, so the pipeline is short when the lead frames are queued (spacer ~1.05 s as #113)
+        handler.post(() -> {
+            Settings fa = active;
+            if (session == null || fa == null || astro != as) return;
+            try {
+                session.setRepeatingRequest(buildRequest(fa, ASTRO_FAST_PREVIEW_NS, "R"), callback, handler);
+            } catch (Exception ignored) {
+                // the series starts anyway
+            }
+        });
         photoStatus = String.format(Locale.US, "astro #%d: %d frames, starting...", seq, e.length);
         long nowM = clock.toMaster(android.os.SystemClock.elapsedRealtimeNanos());
         long waitMs = nowM == Long.MIN_VALUE ? ASTRO_DELAY_NS / 1_000_000L
@@ -476,7 +575,7 @@ final class SyncCamera {
                 session.capture(buildAstroRequest(ASTRO_LEAD_NS, s[0], "W0"), callback, handler);
                 session.capture(buildAstroRequest(ASTRO_LEAD_NS, s[0], "W1"), callback, handler);
                 // safety: no start report of W1 -> the frames go anyway (not synchronised)
-                handler.postDelayed(() -> astroQueueFrames(as, -1, "start sync FAILED (no start report): not synchronised"),
+                handler.postDelayed(() -> astroQueueFrames(as, -1, "start sync FAILED (no start report): not synchronised", null),
                         3000);
                 photoStatus = String.format(Locale.US, "astro #%d: %d frames running (about %.0f s)", seq, e.length,
                         (as.deadlineMs - 30_000L - android.os.SystemClock.elapsedRealtime()) / 1e3);
@@ -501,40 +600,245 @@ final class SyncCamera {
         }
         long tm = as.clock.toMaster(ts);
         if (astroW0Ts == 0 || tm == Long.MIN_VALUE) {
-            astroQueueFrames(as, -1, "start sync FAILED (no W0 start / no clock): not synchronised");
+            astroQueueFrames(as, -1, "start sync FAILED (no W0 start / no clock): not synchronised", null);
             return;
         }
         long p = ts - astroW0Ts;                 // W period: exposure start to exposure start
         long gap = p - ASTRO_LEAD_NS;            // the HAL's gap after an exposure
+        AstroRule rule = astroRule();
+        if (rule != null) {
+            // V0.205 dev02 (item 1): the MEASURED start rule (Probe "Astro start-timing test", 2026-12-12, both
+            // 7a): W2 starts p + d after W1 (d = -19.3 ms), the first frame a*spacer + b after W2 starts
+            // (a = 1.25..1.26, b = -29..-38 ms, rms 0.14..0.44 ms). #113's 5.5 ms came from the old model:
+            // its spacers differed by 19 ms and the camera stretches a spacer by a = 1.25 (0.25 * 19 = 4.7 ms).
+            // (dev02: the target was "first frame ENDS at T" - wrong for a long first frame, see below)
+            // dev02a (#114: a 16 s first frame put the target 16 s in the past): the first frame STARTS at T (the
+            // same plan on all phones -> same ends too)
+            long w2 = tm + p + rule.dNs;
+            // dev03 (item 3, #115: a 16 s first frame started 1.8 / 2.0 s late, 203 ms apart - the rule holds only
+            // for a SHORT frame after the spacer): a long first frame gets a short sync frame Z before it (1/30 s,
+            // not used); the rule puts Z's start at T - its frame, the first frame follows at about T
+            astroUseZ = astroE[0] > ASTRO_Z_LIMIT_NS;
+            String key = "r" + astroKey() + (astroUseZ ? "_z" : "");
+            long corr = astroCorrNs(key);
+            long zLead = astroUseZ ? astroZDur() : 0;
+            long spacer = Math.round((astroT - zLead - corr - w2 - rule.bNs) / rule.a);
+            if (spacer < ASTRO_SPACER_MIN_NS || spacer > ASTRO_SPACER_MAX_NS) {
+                astroQueueFrames(as, -1, String.format(Locale.US,
+                        "start sync FAILED (spacer %.1f ms out of range, W period %.3f ms): not synchronised",
+                        spacer / 1e6, p / 1e6), null);
+                return;
+            }
+            as.syncOk = true;
+            as.corrKey = key;
+            astroQueueFrames(as, spacer, String.format(Locale.US,
+                    "start sync (rule %s: a %.4f, b %.2f ms, d %.2f ms): W period %.3f ms, spacer %.3f ms "
+                            + "(phone correction %.3f ms)%s%s -> first frame starts at T",
+                    rule.src, rule.a, rule.bNs / 1e6, rule.dNs / 1e6, p / 1e6, spacer / 1e6, corr / 1e6,
+                    astroUseZ ? String.format(Locale.US, ", sync frame Z 1/30 s (%.1f ms) before the long first frame",
+                            zLead / 1e6) : "",
+                    spacer < ASTRO_RULE_SPACER_MIN_NS || spacer > ASTRO_RULE_SPACER_MAX_NS
+                            ? ", WARNING spacer outside the measured range 950-1320 ms" : ""), rule);
+            return;
+        }
         long w2 = tm + p;                        // master time W2 will start
         // this phone's own correction, learned from its previous series (the camera adds a phone-
         // specific pause after the spacer: 0.4 ms on one Pixel 7a, 5-7 ms on the other, 2026-11-17)
-        long corr = astroCorrNs();
-        long spacer = astroT - w2 - gap - corr;  // W2 exposure: the first frame starts at T
+        astroUseZ = astroE[0] > ASTRO_Z_LIMIT_NS;                // dev03: sync frame, as above
+        String okey = astroKey() + (astroUseZ ? "_z" : "");
+        long corr = astroCorrNs(okey);
+        long spacer = astroT - (astroUseZ ? astroZDur() : 0) - w2 - gap - corr;  // W2 exposure: the first frame starts at T
         if (spacer < ASTRO_SPACER_MIN_NS || spacer > ASTRO_SPACER_MAX_NS) {
             astroQueueFrames(as, -1, String.format(Locale.US,
                     "start sync FAILED (spacer %.1f ms out of range, W period %.3f ms): not synchronised",
-                    spacer / 1e6, p / 1e6));
+                    spacer / 1e6, p / 1e6), null);
             return;
         }
         as.syncOk = true;
+        as.corrKey = okey;
         astroQueueFrames(as, spacer, String.format(Locale.US,
                 "start sync: W period %.3f ms (gap %.3f ms), spacer %.3f ms (phone correction %.3f ms) -> first frame at T",
-                p / 1e6, gap / 1e6, spacer / 1e6, corr / 1e6));
+                p / 1e6, gap / 1e6, spacer / 1e6, corr / 1e6)
+                + (astroUseZ ? ", sync frame Z 1/30 s before the long first frame" : ""), null);
     }
 
-    /** Camera thread: spacer W2 (spacerNs, or a plain lead-in when < 0) + all frames of the series, once. */
-    private void astroQueueFrames(AstroCapture as, long spacerNs, String note) {
+    static final long ASTRO_FAST_PREVIEW_NS = 33_333_333L;
+    // dev04: the rule (with the sync frame) was measured for spacers 1.0 - 1.32 s (0.5 s: +130 ms off)
+    static final long ASTRO_RULE_SPACER_MIN_NS = 950_000_000L, ASTRO_RULE_SPACER_MAX_NS = 1_320_000_000L;
+    // dev04 (item 3, test D): a frame-duration change moves the next start 1.0x when the next frame has the same
+    // exposure (4 s frames: 0.98 / 1.06 / 0.81 / 1.03); the saved gain (test C, 2.0) is for an exposure change
+    static final double ASTRO_LOOP_GAIN_SAME = 1.0;
+
+    // dev03 (item 3): a first frame longer than this gets the short sync frame Z after the spacer
+    static final long ASTRO_Z_LIMIT_NS = 500_000_000L, ASTRO_Z_NS = 33_333_333L;
+    private boolean astroUseZ;                 // camera thread: this series has the sync frame
+
+    /** The sync frame's duration (as the timing test's first frame: 1/30 s, frame = max(min frame, + 20 ms)). */
+    private long astroZDur() {
+        return Math.max(minFrameDurationNs, ASTRO_Z_NS + ASTRO_PAD_NS);
+    }
+
+    /**
+     * V0.205 dev02: the measured astro start rule of this phone (Probe "Astro start-timing test" saves it, prefs
+     * "astroSync"), else the Pixel 7a default (both 7a, 2026-12-12), else null (other models: the old model).
+     */
+    static final class AstroRule {
+        final double a, gain;            // spacer stretch; closed loop: start shift per frame-duration change
+        final long bNs, dNs;             // first frame start = W2 start + a * spacer + b; W2 start = W1 start + p + d
+        final String src;
+
+        AstroRule(double a, long bNs, long dNs, double gain, String src) {
+            this.a = a;
+            this.bNs = bNs;
+            this.dNs = dNs;
+            this.gain = gain;
+            this.src = src;
+        }
+    }
+
+    static final double ASTRO_7A_A = 1.255, ASTRO_LOOP_GAIN = 2.0;
+    static final long ASTRO_7A_B_NS = -33_600_000L, ASTRO_7A_D_NS = -19_300_000L;
+
+    private AstroRule astroRule() {
+        if (prefCtx != null) {
+            android.content.SharedPreferences sp = prefCtx.getSharedPreferences("astroSync", android.content.Context.MODE_PRIVATE);
+            if (sp.contains("ruleA")) {
+                return new AstroRule(sp.getFloat("ruleA", 1f), sp.getLong("ruleBNs", 0), sp.getLong("ruleDNs", 0),
+                        sp.getFloat("loopGain", (float) ASTRO_LOOP_GAIN), "measured");
+            }
+        }
+        if ("Pixel 7a".equals(android.os.Build.MODEL)) {
+            return new AstroRule(ASTRO_7A_A, ASTRO_7A_B_NS, ASTRO_7A_D_NS, ASTRO_LOOP_GAIN, "Pixel 7a default");
+        }
+        return null;
+    }
+
+    // V0.205 dev02 (item 2, user: "can they compensate for it during the procedure?"): CLOSED LOOP. The frames
+    // are queued one by one (each when the frame two before starts - start-timing test variant C: all frames
+    // came on time, and a frame-duration change of x moved the next start by gain * x, gain 2.0). Every frame
+    // start is compared with the nominal schedule (first frame ends at T, then each frame's duration); the
+    // error is removed through the duration of the next frame still to be queued. The camera's pause at an
+    // exposure change is not known, but it is the same on phones of the same model (variants A/C): there
+    // the error is carried over; frames with the same exposure measure it again (jitter, drift, rule error).
+    static final long ASTRO_LOOP_AHEAD_NS = 400_000_000L;   // a frame is queued at least this long before its start
+    static final long ASTRO_LOOP_MAX_NS = 15_000_000L;      // largest start shift per frame
+    private volatile AstroCapture astroLoop;   // camera thread: the series under the closed loop
+    private int astroLastJ;                    // last frame handled by the loop
+    private long[] astroDur, astroCorrL, astroStartM;   // nominal duration (master), start shift applied, start
+    private int astroNextQ;                    // next frame to queue
+    private long astroErr;                     // start error of the last started frame vs the nominal schedule
+    private double astroLoopGain, astroLPerM;
+    private final StringBuffer astroLoopLog = new StringBuffer();
+
+    /** Camera thread: spacer W2 (spacerNs, or a plain lead-in when < 0) + the frames (all, or closed loop). */
+    private void astroQueueFrames(AstroCapture as, long spacerNs, String note, AstroRule loop) {
         if (astroPending != as || astro != as) return;
         astroPending = null;
-        as.syncNote = note;
+        // V0.205 dev01 (item 2, user 2026-12-12): DRIFT COMPENSATION - this phone's clock runs at a slightly
+        // different rate than the CONTROL's (#113: 3.8 ppm = 60 us per 16 s frame). The clock fit knows the
+        // rate: every frame's duration (not its exposure) is lengthened / shortened so that it lasts the same
+        // in master time on all phones
+        double lPerM = localPerMaster(as.clock);
+        as.syncNote = note + (Double.isNaN(lPerM) ? ", drift: rate unknown (not compensated)"
+                : String.format(Locale.US, ", drift %+.2f ppm compensated (%+.1f us per 16 s frame)",
+                (lPerM - 1) * 1e6, (lPerM - 1) * 16e9 / 1e3));
+        astroLPerM = Double.isNaN(lPerM) ? 1 : lPerM;
         try {
             session.capture(buildAstroRequest(spacerNs > 0 ? spacerNs : ASTRO_LEAD_NS, astroS[0], "W2"), callback, handler);
-            for (int j = 0; j < astroE.length; j++) {
-                session.capture(buildAstroRequest(astroE[j], astroS[j], "A" + j), callback, handler);
+            if (spacerNs > 0 && astroUseZ) session.capture(buildAstroRequest(ASTRO_Z_NS, astroS[0], "Z"), callback, handler);
+            if (loop == null) {
+                astroLoop = null;
+                for (int j = 0; j < astroE.length; j++) astroQueueOne(j, 0);
+                return;
             }
+            int n = astroE.length;
+            astroLoop = as;
+            astroDur = new long[n];
+            astroCorrL = new long[n];
+            astroStartM = new long[n];
+            for (int j = 0; j < n; j++) {
+                astroDur[j] = Math.max(minFrameDurationNs, astroE[j] + ASTRO_FRAME_PAD_NS);
+                astroStartM[j] = Long.MIN_VALUE;
+            }
+            astroNextQ = 0;
+            astroLastJ = -1;
+            astroErr = 0;
+            astroLoopGain = loop.gain > 0.5 && loop.gain < 4 ? loop.gain : ASTRO_LOOP_GAIN;
+            astroLoopLog.setLength(0);
+            astroLoopFill(-1);
         } catch (Exception ex) {
             abortAstro(as, ex.getMessage());
+        }
+    }
+
+    /** Camera thread: queue frame j with a start shift corrNs (of the NEXT frame) on top of the drift compensation. */
+    private void astroQueueOne(int j, long corrNs) throws Exception {
+        long dur = Math.max(minFrameDurationNs, astroE[j] + ASTRO_FRAME_PAD_NS);
+        long extra = Math.round(dur * (astroLPerM - 1));
+        if (corrNs != 0) {
+            boolean same = j + 1 < astroE.length && astroE[j + 1] == astroE[j] && astroS[j + 1] == astroS[j];
+            double g = same ? ASTRO_LOOP_GAIN_SAME : astroLoop != null ? astroLoopGain : ASTRO_LOOP_GAIN;
+            extra += Math.round(corrNs / g);
+        }
+        session.capture(buildAstroRequest(astroE[j], astroS[j], "A" + j, extra), callback, handler);
+    }
+
+    /** Camera thread: frame k started (k = -1: W2 queued) - queue the frames due now, with their corrections. */
+    private void astroLoopFill(int k) throws Exception {
+        int n = astroE.length;
+        while (astroNextQ < n) {
+            int q = astroNextQ;
+            long ahead = 0;                              // how far ahead q would be when frame k + 1 starts
+            for (int i = k + 1; i < q; i++) ahead += astroDur[i];
+            if (q > k + 2 && ahead >= ASTRO_LOOP_AHEAD_NS) break;
+            long c = 0;
+            if (k >= 0 && q < n - 1) {                   // the last frame's duration moves nothing
+                long pred = astroErr;                    // predicted error of frame q's start
+                for (int i = k; i < q; i++) pred += astroCorrL[i];
+                c = Math.max(-ASTRO_LOOP_MAX_NS, Math.min(ASTRO_LOOP_MAX_NS, -pred));
+                if (Math.abs(c) < 100_000L) c = 0;       // < 0.1 ms: below the frame jitter
+            }
+            astroCorrL[q] = c;
+            astroQueueOne(q, c);
+            astroNextQ = q + 1;
+        }
+    }
+
+    /** Camera thread: an astro frame started (tMaster = MIN_VALUE: failed / unknown) - closed loop step. */
+    private void astroLoopStarted(AstroCapture as, int j, long tMaster) {
+        if (astroLoop != as || astro != as || astroE == null || j < 0 || j >= astroE.length) return;
+        if (j <= astroLastJ) return;                  // already handled (started, then failed)
+        int last = astroLastJ;
+        astroLastJ = j;
+        String how;
+        if (j == 0) {
+            if (tMaster == Long.MIN_VALUE) {
+                astroErr = 0;
+                how = "start unknown";
+            } else {
+                astroErr = tMaster - astroT;
+                how = "vs target";
+            }
+        } else if (last == j - 1 && tMaster != Long.MIN_VALUE && astroStartM[j - 1] != Long.MIN_VALUE
+                && astroE[j] == astroE[j - 1] && astroS[j] == astroS[j - 1]) {
+            astroErr += tMaster - astroStartM[j - 1] - astroDur[j - 1];   // same exposure: measured
+            how = "measured";
+        } else {
+            // exposure change (the same on all phones) or a start not reported: carried, with the shifts given
+            for (int i = Math.max(0, last); i < j; i++) astroErr += astroCorrL[i];
+            how = tMaster == Long.MIN_VALUE ? "start unknown, carried" : "carried";
+        }
+        astroStartM[j] = tMaster;
+        try {
+            astroLoopFill(j);
+        } catch (Exception ex) {
+            abortAstro(as, ex.getMessage());
+            return;
+        }
+        astroLoopLog.append(String.format(Locale.US, " A%d %+.2f (%s)", j, astroErr / 1e6, how));
+        int q = astroNextQ - 1;
+        if (q > j && astroCorrL[q] != 0 && j >= 0) {
+            astroLoopLog.append(String.format(Locale.US, " -> A%d %+.2f", q, astroCorrL[q] / 1e6));
         }
     }
 
@@ -546,23 +850,61 @@ final class SyncCamera {
     static final long ASTRO_CORR_MAX_NS = 50_000_000L;   // larger errors: something else went wrong
     private android.content.Context prefCtx;
 
-    private long astroCorrNs() {
+    /** V0.204 dev02: the astro timing correction per RAW sensor (a physical sensor has its own readout). */
+    private String astroKey() {
+        String p = rawPhysInUse;
+        return p == null ? "corrNs" : "corrNs_" + p;
+    }
+
+    /** V0.204 dev02: characteristics of the sensor delivering the RAW frames. */
+    private CameraCharacteristics rawCh() {
+        CameraCharacteristics c = rawChars;
+        return c != null ? c : chars;
+    }
+
+    /** V0.204 dev02: the physical RAW sensor of the running session (null = the logical camera / main sensor). */
+    String rawSensor() {
+        return rawPhysInUse;
+    }
+
+    /** V0.204 dev02: the RAW sensor's own capture result (physical stream), else the logical result. */
+    @SuppressWarnings("deprecation")
+    private CaptureResult rawResult(TotalCaptureResult r) {
+        String p = rawPhysInUse;
+        if (p == null) return r;
+        try {
+            java.util.Map<String, CaptureResult> m = r.getPhysicalCameraResults();
+            CaptureResult pr = m != null ? m.get(p) : null;
+            return pr != null ? pr : r;
+        } catch (Exception e) {
+            return r;
+        }
+    }
+
+    private long astroCorrNs(String key) {
         if (prefCtx == null) return 0;
-        return prefCtx.getSharedPreferences("astroSync", android.content.Context.MODE_PRIVATE).getLong("corrNs", 0);
+        return prefCtx.getSharedPreferences("astroSync", android.content.Context.MODE_PRIVATE).getLong(key, 0);
     }
 
     private void learnAstroCorr(AstroCapture as) {
-        if (prefCtx == null || !as.syncOk || as.a0StartMaster == Long.MIN_VALUE || as.a0ExposureNs <= 0) return;
-        long err = as.a0StartMaster - as.startMaster + as.a0ExposureNs;
+        if (prefCtx == null || App.resetting || !as.syncOk || as.a0StartMaster == Long.MIN_VALUE || as.a0ExposureNs <= 0) return;
+        // rule start (dev02a): first frame START at T; old model: its end (short first frames only)
+        boolean ruleKey = as.corrKey != null && as.corrKey.startsWith("r");
+        long err = as.a0StartMaster - as.startMaster + (ruleKey ? 0 : as.a0ExposureNs);
         if (Math.abs(err) > ASTRO_CORR_MAX_NS) return;
-        long corr = astroCorrNs() + Math.round(ASTRO_CORR_GAIN * err);
-        prefCtx.getSharedPreferences("astroSync", android.content.Context.MODE_PRIVATE).edit().putLong("corrNs", corr).apply();
+        String key = as.corrKey != null ? as.corrKey : astroKey();
+        long corr = astroCorrNs(key) + Math.round(ASTRO_CORR_GAIN * err);
+        prefCtx.getSharedPreferences("astroSync", android.content.Context.MODE_PRIVATE).edit().putLong(key, corr).apply();
         as.syncNote += String.format(Locale.US, "; first frame %+.3f ms from the model -> correction now %.3f ms",
                 err / 1e6, corr / 1e6);
     }
 
     private void completeAstro(AstroCapture as) {
         if (astro != as) return;
+        if (astroLoop == as) {
+            as.syncNote += String.format(Locale.US, "; closed loop (gain %.2f at an exposure change, 1.00 same exposure), start error ms vs nominal [and the start shift "
+                    + "given to a later frame]:%s", astroLoopGain, astroLoopLog);
+        }
         learnAstroCorr(as);
         astro = null;
         astroSubmitNs = 0;
@@ -686,9 +1028,30 @@ final class SyncCamera {
      * One astro frame: RAW + preview (the preview shows the long frame). Full manual control: the
      * Pixel HAL limits the frame duration to the AE fps range unless the control mode is OFF;
      * white balance = the gains / matrix in use just before (AWB is off in this mode); focus at
-     * infinity; lens shading map for the merge.
+     * infinity, or the manual focus (dev04); lens shading map for the merge.
      */
     private CaptureRequest buildAstroRequest(long exposureNs, int iso, String tag) throws Exception {
+        return buildAstroRequest(exposureNs, iso, tag, 0);
+    }
+
+    /** V0.205 dev01: local frame time per master frame time (1 + rate difference), NaN if the clock fit is unknown. */
+    private static double localPerMaster(LedCapture.Clock clock) {
+        if (clock == null) return Double.NaN;
+        long t = android.os.SystemClock.elapsedRealtimeNanos();
+        long m1 = clock.toMaster(t), m2 = clock.toMaster(t + 10_000_000_000L);
+        if (m1 == Long.MIN_VALUE || m2 == Long.MIN_VALUE) return Double.NaN;
+        double mPerL = (m2 - m1) / 1e10;
+        if (Math.abs(mPerL - 1) > 200e-6) return Double.NaN;      // > 200 ppm: not a clock rate, a bad fit
+        return 1 / mPerL;
+    }
+
+    static final long ASTRO_PAD_NS = 20_000_000L;      // lead / spacer / sync frames: frame duration = exposure + 20 ms
+    // dev03 (item 1, #115: 16 s frames lasted 16.028 s for 16.020 asked - the camera needs >= exposure + ~28 ms, so
+    // the loop's -7.5 ms did nothing): series frames get exposure + 50 ms, the loop can shorten and lengthen
+    static final long ASTRO_FRAME_PAD_NS = 50_000_000L;
+
+    /** extraNs (dev04): added to the frame duration only (drift compensation), the exposure stays. */
+    private CaptureRequest buildAstroRequest(long exposureNs, int iso, String tag, long extraNs) throws Exception {
         CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_MANUAL);
         applyZoom(b);
         b.addTarget(rawReader.getSurface());
@@ -696,7 +1059,10 @@ final class SyncCamera {
         b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF);
         b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
         b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
-        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, 0f);
+        // V0.205 dev01 (item 1, user: "sometimes it is useful to be able to focus in ASTRO"): a focus set by hand (tap /
+        // manual distance) is used; autofocus keeps infinity as before (AF in the dark may stop anywhere)
+        Look lk = look;
+        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, lk != null && lk.focusManual ? lk.diopters : 0f);
         Range<Integer>[] fr = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
         if (fr != null && fr.length > 0) {
             Range<Integer> lo = fr[0];
@@ -705,7 +1071,8 @@ final class SyncCamera {
         }
         b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs);
         b.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
-        b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(minFrameDurationNs, exposureNs + 20_000_000L));
+        long pad = tag.startsWith("A") ? ASTRO_FRAME_PAD_NS : ASTRO_PAD_NS;
+        b.set(CaptureRequest.SENSOR_FRAME_DURATION, Math.max(minFrameDurationNs, exposureNs + pad) + extraNs);
         android.hardware.camera2.params.RggbChannelVector g = appliedGains;
         android.hardware.camera2.params.ColorSpaceTransform x = appliedXform;
         if (g != null && x != null) {
@@ -767,9 +1134,43 @@ final class SyncCamera {
         return a == null ? -1 : Math.min(a.exposureNs, a.periodNs - EXPOSURE_MARGIN_NS) * (double) a.iso;
     }
 
+    volatile int frameIso;                           // ISO of the frame just delivered (camera thread)
+
+    /** dev08b: exposure ns x ISO of the frame just delivered (0 = none yet). */
+    double frameLight() {
+        return frameExposureNs * (double) frameIso;
+    }
+
+    /** dev08b: the frame time of the active settings (ms). */
+    long activePeriodMs() {
+        Settings a = active;
+        return a == null ? 33 : a.periodNs / 1_000_000;
+    }
+
     /** A burst is being collected or written (a new one would be skipped). */
     boolean burstBusy() {
         return burst != null || burstWriting || astro != null;
+    }
+
+    /** dev09: a photo of any format still being taken or saved on this phone. */
+    boolean photoBusy() {
+        return photo != null || burstBusy();
+    }
+
+    /** dev02b: why photoBusy() (for the log), null if not busy. */
+    String photoBusyReason() {
+        if (photo != null) return "own photo in progress";
+        if (burst != null) return "own HDR burst capturing";
+        if (burstWriting) return "own HDR burst merging / saving";
+        if (astro != null) return "own astro series";
+        return null;
+    }
+
+    /** dev09: photos this phone could not take for a reason other than "busy" (reported as handled). */
+    volatile int failedPhotoSeq = -1;
+
+    private void photoFailed(int seq) {
+        failedPhotoSeq = Math.max(failedPhotoSeq, seq);
     }
 
     /**
@@ -781,13 +1182,14 @@ final class SyncCamera {
     volatile float rawDark = Float.NaN;       // mean of the darker half of 8x8 block means (0..1)
     volatile float rawMedian = Float.NaN;
     private int rawStatsCount;
+    volatile long rawStatsMs;                 // dev18: elapsedRealtime when rawStats were last computed
 
     private void updateRawStats(Image img) {
         Image.Plane p = img.getPlanes()[0];
         java.nio.ShortBuffer sb = p.getBuffer().order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer();
         int stride = p.getRowStride() / 2, w = img.getWidth(), h = img.getHeight();
         // dev03: the frame's real levels (10 Pro: characteristics 256/4095, stream 64/~1023)
-        RawLevels lv = rawLevels != null ? rawLevels : RawLevels.of(chars, null);
+        RawLevels lv = rawLevels != null ? rawLevels : RawLevels.of(rawCh(), null);
         float white = lv.white, black = lv.black0();
         int[] hist = new int[1025];
         int n = 0, clipped = 0;
@@ -821,6 +1223,7 @@ final class SyncCamera {
         if (p995 < 0) p995 = 0;
         if (p999 < 0) p999 = p995;
         rawStats = new float[]{p995 / 1024f, clipped / (float) n, p999 / 1024f};
+        rawStatsMs = android.os.SystemClock.elapsedRealtime();
         // dark half: mean of the darker half of 8x8 block means (block means average the noise, so
         // the fast frame predicts the dark parts of a longer frame: lamp test 0.0415 vs 0.0409)
         int bw = w / 8, bh = h / 8;
@@ -867,9 +1270,12 @@ final class SyncCamera {
             }
             return;
         }
-        // RAW statistics (16 MP): every 10th frame only while AE runs (statsWanted), else every 90th
-        // (~3 s) - computed continuously they took 35 % of a big CPU core (~0.3 W, 2026-11-17)
-        if (burst == null && !burstWriting && (rawStatsCount++ % (statsWanted ? 10 : 90)) == 0) {
+        // RAW statistics (16 MP): every 90th frame (~3 s) - computed continuously they took 35 % of a big CPU core
+        // (~0.3 W, 2026-11-17); while AE runs (statsWanted) at most every 150 ms (dev18: was every 10th frame =
+        // 2.5 s at 1/4 s frames - AE steps measured RAW data of the OLD exposure)
+        boolean statsDue = statsWanted ? android.os.SystemClock.elapsedRealtime() - rawStatsMs >= 150
+                : rawStatsCount++ % 90 == 0;
+        if (burst == null && !burstWriting && statsDue) {
             try {
                 updateRawStats(img);
             } catch (Exception ignored) {
@@ -891,6 +1297,7 @@ final class SyncCamera {
         long nowMaster = b.clock.toMaster(android.os.SystemClock.elapsedRealtimeNanos());
         if (!b.complete(nowMaster)) return;
         burst = null;
+        stepHoldUntilNs = 0;                  // dev11: the long block is over
         burstWriting = true;
         b.finished = true;
         burstMerging = true;
@@ -1101,16 +1508,45 @@ final class SyncCamera {
         handler.post(this::refreshRepeating);
     }
 
+    // V0.203 dev06d (standby test 2026-12-10, 4 fps): the 7a moves its frame timing by at most the gap between
+    // the exposure and the frame time (~1 ms at 248.8 / 250 ms); a longer frame became a WHOLE extra period.
+    // For a big phase step the aligner caps the stream exposure for a few frames (ISO raised by the same factor:
+    // same brightness), steps, then releases the cap. 0 = no cap. Not in photo captures.
+    volatile long expCapNs;
+
+    void setExposureCap(long ns) {
+        if (ns == expCapNs) return;
+        expCapNs = ns;
+        handler.post(this::refreshRepeating);
+    }
+
+    /** The frame time of the running stream (ns), 0 when not streaming (V0.203 dev05: sync at any fps). */
+    long activePeriodNs() {
+        Settings a = active;
+        return a == null ? 0 : a.periodNs;
+    }
+
+    /** V0.203 dev06b: changes with every camera close (standby, fps change, astro ...): the sensor restarts at
+     *  a random phase. Camera thread. */
+    int sessionGeneration() {
+        return generation;
+    }
+
     /** A phase step could be requested now (stream running, no HDR burst / astro series). */
     boolean stepsAllowed() {
         return active != null && session != null && burst == null && astro == null;
     }
+
+    private volatile long stepHoldUntilNs;
 
     String requestStep(long deltaNs) {
         Settings a = active;
         if (a == null || session == null) return null;
         // no phase correction while an HDR burst is collected: all 8 frames keep the same timing
         if (burst != null || astro != null) return null;
+        // V0.208 dev11 (#B2): none from the press of an HDR+ long block on (a step queued before the long requests
+        // delays them: 10 Pro probe, the CAMERA's long frame came 3 - 5 frames after the CONTROL's)
+        if (SystemClock.elapsedRealtimeNanos() < stepHoldUntilNs) return null;
         long d = a.periodNs + deltaNs;
         // With the full-resolution JPEG stream in the session the camera refuses frames shorter than
         // the JPEG minimum even when the JPEG stream is not used (photo mode: use 29.9 fps).
@@ -1172,6 +1608,7 @@ final class SyncCamera {
             ring.clear();
             PhotoBurst b = burst;
             burst = null;
+            stepHoldUntilNs = 0;
             if (b != null) {
                 b.finished = true;
                 photoStatus = "burst #" + b.seq + ": camera restarted";
@@ -1197,7 +1634,7 @@ final class SyncCamera {
         handler.post(() -> {
             if (w == previewMax) return;
             previewMax = w;
-            if (settings == null) return;
+            if (settings == null || settings.photoMode) return;   // dev12i: photos always use the full preview
             if (recording) reopenAfterRecording = true;
             else reopen();
         });
@@ -1216,6 +1653,14 @@ final class SyncCamera {
         }
         try {
             chars = cm.getCameraCharacteristics(s.cameraId);
+            rawChars = chars;
+            if (s.rawPhysId != null && s.photoMode && s.raw()) {
+                try {
+                    rawChars = cm.getCameraCharacteristics(s.rawPhysId);
+                } catch (Exception e) {
+                    Log.w(TAG, "physical RAW sensor " + s.rawPhysId + ": " + e);
+                }
+            }
             prepare(s.periodNs, s.videoHeight, s.photoMode, s.appJpeg);
             final int gen = generation;
             status = "opening camera " + s.cameraId + (s.zoom != 1f ? " zoom " + s.zoom : "");
@@ -1323,7 +1768,7 @@ final class SyncCamera {
         for (int pass = 0; pass < 2 && best == null; pass++) {
             long maxDur = pass == 0 ? periodNs / 2 : (long) (periodNs * 1.005);
             for (Size z : sizes) {
-                if (z.getWidth() > previewMaxW() || z.getHeight() > 1080) continue;
+                if (z.getWidth() > (photoMode ? 1920 : previewMaxW()) || z.getHeight() > 1080) continue;   // dev12i
                 if (Math.abs(z.getWidth() / (double) z.getHeight() / want - 1) > 0.01) continue;
                 if (map.getOutputMinFrameDuration(SurfaceTexture.class, z) > maxDur) continue;
                 long area = (long) z.getWidth() * z.getHeight();
@@ -1442,9 +1887,13 @@ final class SyncCamera {
             } else if (jpegSize != null) {
                 jpegMinFrameDurationNs = map.getOutputMinFrameDuration(ImageFormat.JPEG, jpegSize);
             }
-            // RAW: the largest RAW_SENSOR size (full sensor, e.g. 4624x3472)
+            // RAW: the largest RAW_SENSOR size (full sensor, e.g. 4624x3472); V0.204 dev02: of the physical
+            // RAW sensor when there is one (10 Pro telephoto 4032x3024)
             rawSize = null;
-            Size[] rs = map.getOutputSizes(ImageFormat.RAW_SENSOR);
+            StreamConfigurationMap rmap = rawChars != null && rawChars != chars
+                    ? rawChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) : map;
+            if (rmap == null) rmap = map;
+            Size[] rs = rmap.getOutputSizes(ImageFormat.RAW_SENSOR);
             if (rs != null) {
                 for (Size z : rs) {
                     if (rawSize == null || (long) z.getWidth() * z.getHeight()
@@ -1453,7 +1902,7 @@ final class SyncCamera {
             }
             if (rawSize != null) {
                 jpegMinFrameDurationNs = Math.max(jpegMinFrameDurationNs,
-                        map.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, rawSize));
+                        rmap.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, rawSize));
             }
         }
 
@@ -1569,8 +2018,7 @@ final class SyncCamera {
             } else if (!s.photoMode && recorder != null) {
                 outputs.add(recorder.surface());
             }
-            device.createCaptureSession(outputs,
-                    new CameraCaptureSession.StateCallback() {
+            CameraCaptureSession.StateCallback scb = new CameraCaptureSession.StateCallback() {
                         @Override public void onConfigured(CameraCaptureSession cs) {
                             if (gen != generation) {
                                 cs.close();
@@ -1597,7 +2045,31 @@ final class SyncCamera {
                             status = "session configuration failed";
                             if (gen == generation) retryOpen();
                         }
-                    }, handler);
+                    };
+            // V0.204 dev02 (fix B): the RAW stream from the lens's own sensor (physical stream of the logical
+            // camera; Physical RAW test 2026-12-12: 10 Pro tele + ultra-wide, 7a ultra-wide, Pixel 4 tele)
+            String phys = rawReader != null && rawChars != chars && s.rawPhysId != null ? s.rawPhysId : null;
+            rawPhysInUse = phys;
+            PhotoBurst.rawSensor = phys;
+            // dev03b: the sensor the RAW really comes from - an ultra-wide inside a logical camera (zoom < 1)
+            // without its own stream gives the main sensor's RAW
+            PhotoBurst.rawKind = s.lensKind == Lenses.WIDE && (phys != null || s.zoom >= 1f) ? "wide"
+                    : s.lensKind == Lenses.TELE && phys != null ? "tele"
+                    : s.lensKind == Lenses.FRONT ? "front" : s.lensKind < 0 ? null : "main";
+            if (phys != null) {
+                List<android.hardware.camera2.params.OutputConfiguration> oc = new ArrayList<>();
+                Surface rsf = rawReader.getSurface();
+                for (Surface o : outputs) {
+                    android.hardware.camera2.params.OutputConfiguration c = new android.hardware.camera2.params.OutputConfiguration(o);
+                    if (o == rsf) c.setPhysicalCameraId(phys);
+                    oc.add(c);
+                }
+                Log.i(TAG, "session with the RAW stream of physical sensor " + phys + " " + rawSize);
+                device.createCaptureSession(new android.hardware.camera2.params.SessionConfiguration(
+                        android.hardware.camera2.params.SessionConfiguration.SESSION_REGULAR, oc, handler::post, scb));
+            } else {
+                device.createCaptureSession(outputs, scb, handler);
+            }
         } catch (Throwable e) {
             Log.e(TAG, "cannot create session", e);
             status = "cannot create session: " + e.getMessage();
@@ -1613,7 +2085,8 @@ final class SyncCamera {
     private CaptureRequest buildRequest(Settings s, long frameDurationNs, String tag, long longExposureNs, int longIso)
             throws Exception {
         // P + rate (DEVELOPMENT #46): the stream frames and phase steps carry the period trim
-        if (longExposureNs <= 0 && tag != null && (tag.startsWith("R") || tag.startsWith("S"))) frameDurationNs += trimNs;
+        if (longExposureNs <= 0 && tag != null && (tag.startsWith("R") || tag.startsWith("S") || tag.startsWith("P")))
+            frameDurationNs += trimNs;                   // V0.207 dev03: "P" = latency marker, exactly a stream frame
         CaptureRequest.Builder b = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
         applyZoom(b);
         if (longExposureNs > 0) {
@@ -1622,7 +2095,9 @@ final class SyncCamera {
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
             if (fpsRange != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
             b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs);
-            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, Math.min(longExposureNs, frameDurationNs - EXPOSURE_MARGIN_NS));
+            // dev05 probe "X": the exposure may exceed the frame duration (the frame stretches to k periods)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, tag.startsWith("X") || tag.startsWith("LK") ? longExposureNs
+                    : Math.min(longExposureNs, frameDurationNs - EXPOSURE_MARGIN_NS));
             b.set(CaptureRequest.SENSOR_SENSITIVITY, longIso > 0 ? longIso : s.iso);
             applyTone(b, s.tone);
             b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE,
@@ -1657,9 +2132,18 @@ final class SyncCamera {
         // the exposure must fit into the frame (else the camera lengthens the frame and the timing
         // is lost): up to the period minus a margin; a shortened step frame (locking) gets a
         // shorter exposure for that one frame only
-        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, Math.min(s.exposureNs,
-                Math.min(s.periodNs, frameDurationNs) - EXPOSURE_MARGIN_NS));
-        b.set(CaptureRequest.SENSOR_SENSITIVITY, s.iso);
+        long expNs = Math.min(s.exposureNs, Math.min(s.periodNs, frameDurationNs) - EXPOSURE_MARGIN_NS);
+        int iso = s.iso;
+        long cap = expCapNs;
+        if (cap > 0 && !photoWindow && expNs > cap) {
+            // dev06d: big phase step at long frames - shorter exposure, the ISO keeps the brightness
+            Range<Integer> ir = chars != null ? chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) : null;
+            int isoMax = ir != null ? ir.getUpper() : 3200;
+            iso = (int) Math.min(isoMax, Math.round(s.iso * (double) expNs / cap));
+            expNs = cap;
+        }
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs);
+        b.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
         applyTone(b, s.tone);
         if (s.burst()) {
             // the RAW frames have no lens shading correction: the merge applies this map
@@ -1672,6 +2156,655 @@ final class SyncCamera {
         applyLook(b);
         b.setTag(tag);
         return b.build();
+    }
+
+    // ------------------------------------------------------------------ V0.207 dev06 (L1): HDR+ long frames
+
+    // 7a (latency probe dev03-dev05b, 2026-12-13): a request lands 4 frames after the last exposure end before it
+    // (any phase); a frame lasts max(previous frame duration, own exposure + 0.449 ms); a long frame with the
+    // normal frame duration and exposure k x real period - 0.449 ms lasts exactly k periods (the next frame too:
+    // its stretched duration), the grid stays. The exposure is floored to a sensor line (~14 us): + half a line.
+    static final long LONG_HALF_LINE_NS = 7_000L;
+
+
+    /** V0.208: width of the RAW burst stream, 0 if none. */
+    int rawWidth() {
+        Size r = rawSize;
+        return r == null ? 0 : r.getWidth();
+    }
+
+
+    private long lastRTs;
+    private final double[] realIv = new double[31];
+    private int realIvN;
+
+    /** Median interval of the recent plain stream frames (local clock), 0 if too few. */
+    double realPeriodNs() {
+        synchronized (realIv) {
+            int n = Math.min(realIvN, realIv.length);
+            if (n < 10) return 0;
+            double[] v = java.util.Arrays.copyOf(realIv, n);
+            java.util.Arrays.sort(v);
+            return v[n / 2];
+        }
+    }
+
+    /** Plan entries "-k" (k periods) -> this phone's exposure; uncalibrated model / no period: one frame. */
+    private long[] resolveLong(long[] plan, Settings a) {
+        long[] pe = plan.clone();
+        double real = realPeriodNs();
+        for (int j = 0; j < pe.length; j++) {
+            if (pe[j] >= 0) continue;
+            long k = -pe[j];
+            LongCal lc = LongCal.own;                     // dev12: this phone's Long-frame test
+            if (lc != null && real > 0 && k >= 2) pe[j] = lc.exposureNs((int) k, real) + LONG_HALF_LINE_NS;
+            else pe[j] = a.periodNs - EXPOSURE_MARGIN_NS;
+        }
+        return pe;
+    }
+
+    /** Any entry clearly longer than the stream frames (HDR+ long block). */
+    private static boolean hasLong(long[] pe, Settings a) {
+        long e0 = Math.min(a.exposureNs, a.periodNs - EXPOSURE_MARGIN_NS);
+        for (long e : pe) if (e > 1.5 * e0) return true;
+        return false;
+    }
+
+    /**
+     * HDR+ long block: every long entry ONCE, back to back, requested at slot + LongCal.PHASE after the
+     * exposure ends (master time; dev12b: was T + slot + 0.5 = from the frame STARTS;
+     * dev12: slot = LongCal.submitSlot(), later on a phone with a shorter latency -> the same landing slots). Stretched frames (exposure >
+     * one period) keep the normal frame duration (tag "LK": the exposure is not clamped to it).
+     */
+    private void submitPlusLong(long shortExp, int shortIso, long[] pe, int[] pi, long targetMaster, LedCapture.Clock clock,
+                                long periodNs, long[] submittedAt, int slot) {
+        long nowM = clock.toMaster(SystemClock.elapsedRealtimeNanos());
+        long waitMs = nowM == Long.MIN_VALUE ? 0
+                : Math.max(0, (targetMaster + shortExp + Math.round((slot + LongCal.PHASE) * periodNs) - nowM) / 1_000_000L);
+        handler.postDelayed(() -> {
+            Settings a = active;
+            if (a == null || session == null || rawReader == null) return;
+            try {
+                long dur = a.periodNs + trimNs;
+                long first = 0;
+                for (int j = 0; j < pe.length; j++) {
+                    if (PhotoBurst.sameAsStream(pe[j], pi[j], shortExp, shortIso)) continue;   // from the stream
+                    boolean stretch = pe[j] > dur - EXPOSURE_MARGIN_NS;
+                    CaptureRequest r = buildRequest(a, stretch ? dur : a.periodNs, (stretch ? "LK" : "L") + j, pe[j], pi[j]);
+                    if (first == 0) first = SystemClock.elapsedRealtimeNanos();
+                    session.capture(r, callback, handler);
+                }
+                // dev12d: the FIRST request's time (was after all 11 captures: #243 looked a frame late -> "latency 3")
+                submittedAt[0] = first != 0 ? first : SystemClock.elapsedRealtimeNanos();
+            } catch (Exception ignored) {
+            }
+        }, waitMs);
+    }
+
+    // ------------------------------------------------------------------ V0.208 dev12: Long-frame test (SYSTEM)
+
+    private long blkLastTs;
+    private final double[] blkIv = new double[64];
+    private int blkIvN;
+
+    /** dev12g (item 4 as a guard): the start-to-start spacing of the long frames of an HDR+ block ("LK", back to
+     *  back) vs the k periods they were planned for -> LongCal.checkLength (more than allowNs off: values cleared).
+     *  Camera thread. */
+    private void blockShift(String t, long ts) {
+        if (t.startsWith("LK")) {
+            if (blkLastTs != 0 && blkIvN < blkIv.length) blkIv[blkIvN++] = ts - blkLastTs;
+            blkLastTs = ts;
+        } else if (t.startsWith("R") || t.startsWith("S")) {
+            if (blkIvN > 0) {
+                double p = realPeriodNs();
+                double[] v = java.util.Arrays.copyOf(blkIv, blkIvN);
+                java.util.Arrays.sort(v);
+                double d = v[blkIvN / 2];
+                long k = p > 0 ? Math.round(d / p) : 0;
+                if (k >= 2) LongCal.checkLength(d - k * p, blkIvN + 1, k, p);
+            }
+            blkIvN = 0;
+            blkLastTs = 0;
+        }
+    }
+
+    /** markers (stream-like requests at phase PHASE), long-frame PAIRS of these periods (the length table), then the
+     *  verification blocks (3 back to back, like the HDR+ handheld / tripod blocks) with the measured table */
+    static final int LT_MARKERS = 6;
+    static final int[] LT_K = {2, 4, 8, 15, 29};
+    static final int[] LT_VERIFY_K = {7, 29};
+    static final int LT_VERIFY_N = 3;
+    static final int LT_GAP_MARKER = 3, LT_GAP_LONG = 12;      // stream frames between the requests
+    static final long LT_TIMEOUT_NS = 60_000_000_000L;
+    private volatile LongTest longTest;
+
+    interface LongTestDone {
+        /** cal = null: failed (msg says why). Camera thread. */
+        void done(LongCal cal, String msg);
+    }
+
+    /** Starts the Long-frame test on this phone; null = started, else why not. */
+    String startLongTest(android.content.Context ctx, LongTestDone cb) {
+        Settings a = active;
+        if (a == null || session == null) return "camera not running";
+        if (rawReader == null) return "no RAW stream (photo mode with the HDR+ format needed)";
+        if (a.periodNs > 40_000_000L) return String.format(Locale.US, "frame time %.1f ms > 40 ms (30 fps needed; run the test from the CONTROL)",
+                a.periodNs / 1e6);
+        if (burst != null || astro != null || burstBusy()) return "a burst is running";
+        if (realPeriodNs() <= 0) return "no measured frame period yet";
+        LongTest cur = longTest;
+        if (cur != null && !cur.done) return "already running";
+        long maxE = 1_000_000_000L;
+        try {
+            Range<Long> er = rawCh().get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+            if (er != null) maxE = er.getUpper();
+        } catch (Exception ignored) {
+        }
+        int isoMin = 50;
+        try {
+            Range<Integer> ir = rawCh().get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            if (ir != null) isoMin = ir.getLower();
+        } catch (Exception ignored) {
+        }
+        LongTest lt = new LongTest(ctx, cb, maxE, isoMin);
+        stepHoldUntilNs = SystemClock.elapsedRealtimeNanos() + LT_TIMEOUT_NS + 2_000_000_000L;   // no phase steps
+        longTest = lt;
+        return null;
+    }
+
+    boolean longTestRunning() {
+        LongTest t = longTest;
+        return t != null && !t.done;
+    }
+
+    /**
+     * dev12g. Requests at frame phase LongCal.PHASE (local clock, after a stream frame's exposure end):
+     * <ol>
+     * <li>LT_MARKERS stream frames "Q<i>" -> latency (frames from the last exposure end before a request to its
+     *     frame, the most frequent value);</li>
+     * <li>long-frame TRIPLES "X<i>", "X<100+i>", "X<200+i>" (exposure k x period, normal frame duration, RAW only)
+     *     for LT_K -> the length table (start of the 3rd - start of the 2nd; dev12j: the 1st one's start jitters)
+     *     and the tail (stream back 2+ periods later than k);</li>
+     * <li>VERIFICATION: blocks of LT_VERIFY_N long frames "X<i>", "X<100+i>", "X<200+i>" of LT_VERIFY_K periods with
+     *     the exposure from the NEW table: mean error within LongCal.allowNs(k), each frame within JITTER_NS, the first with the
+     *     measured latency. Only then the values are kept; else the test fails (and the old values are cleared).</li>
+     * </ol>
+     * Writes Info/longtest_*.csv with every frame. Camera thread.
+     */
+    private final class LongTest {
+        final android.content.Context ctx;
+        final LongTestDone cb;
+        final long startNs = SystemClock.elapsedRealtimeNanos();
+        final java.util.ArrayList<int[]> steps = new java.util.ArrayList<>();   // {k (0 = marker), count, verify}
+        final java.util.ArrayList<Long> stepExp = new java.util.ArrayList<>();   // exposure (0 = k x period)
+        final java.util.ArrayList<Long> subNs = new java.util.ArrayList<>();
+        final int isoMin;
+        final long maxE;                                  // dev12n: the sensor's longest exposure (message)
+        final java.util.ArrayList<long[]> fr = new java.util.ArrayList<>();      // ts, exposure, code (-1 = stream)
+        final StringBuilder sb = new StringBuilder();
+        int step, since, waitFrames;
+        boolean waiting, done, verifyAdded;
+        long lastEnd;
+        LongCal measured;
+        String measuredInfo = "";
+
+        LongTest(android.content.Context ctx, LongTestDone cb, long maxE, int isoMin) {
+            this.ctx = ctx;
+            this.cb = cb;
+            this.isoMin = isoMin;
+            this.maxE = maxE;
+            double p = realPeriodNs();
+            for (int i = 0; i < LT_MARKERS; i++) add(0, 1, 0, 0);
+            java.util.ArrayList<Integer> ks = new java.util.ArrayList<>();
+            for (int k : LT_K) {
+                int kk = (int) Math.min(k, Math.floor(maxE / p) - 1);   // the sensor's longest exposure
+                if (kk >= 2 && !ks.contains(kk)) {
+                    ks.add(kk);
+                    add(kk, 3, 0, 0);          // dev12j: 3 frames, the length from the 2nd to the 3rd
+                }
+            }
+            sb.append("# long-frame test, ").append(android.os.Build.MODEL).append(", ").append(App.VERSION)
+                    .append(String.format(Locale.US, ", period %.1f ns, max exposure %d ns%n", p, maxE));
+            sb.append("# F;tag;sensorTsLocalNs;exposureNs\n# Q;tag;submitLocalNs;k;count;exposureNs\n");
+            since = LT_GAP_LONG - 4;
+        }
+
+        private void add(int k, int count, int verify, long exp) {
+            steps.add(new int[]{k, count, verify});
+            stepExp.add(exp);
+            subNs.add(0L);
+        }
+
+        String tagOf(int i, int c) {
+            return (steps.get(i)[0] == 0 ? "Q" : "X") + (100 * c + i);
+        }
+
+        void frame(String tag, long ts, long exp) {
+            if (done) return;
+            int code = -1;
+            if ((tag.startsWith("Q") || tag.startsWith("X")) && tag.length() > 1) {
+                try {
+                    code = Integer.parseInt(tag.substring(1));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            fr.add(new long[]{ts, exp, code});
+            sb.append("F;").append(tag).append(';').append(ts).append(';').append(exp).append('\n');
+            if (SystemClock.elapsedRealtimeNanos() - startNs > LT_TIMEOUT_NS) {
+                finish("timeout at step " + step + " of " + steps.size());
+                return;
+            }
+            if (code >= 0) {
+                // a step is done when its LAST frame came
+                if (waiting && step < steps.size() && code == 100 * (steps.get(step)[1] - 1) + step) {
+                    waiting = false;
+                    since = 0;
+                    step++;
+                }
+                return;
+            }
+            since++;
+            lastEnd = ts + exp;
+            if (waiting) {
+                // the requested frame never came (dropped): go on without it (the analysis then fails)
+                int[] s = steps.get(step);
+                if (++waitFrames > s[0] * s[1] * 3 + 40) {
+                    sb.append("# step ").append(step).append(" missing\n");
+                    waiting = false;
+                    since = 0;
+                    step++;
+                }
+                return;
+            }
+            if (step >= steps.size()) {
+                if (since < LT_GAP_LONG) return;
+                if (!verifyAdded) {
+                    verifyAdded = true;
+                    Object[] r = analyse();
+                    measured = (LongCal) r[0];
+                    measuredInfo = (String) r[1];
+                    if (measured == null) {
+                        finish(measuredInfo.startsWith("this camera") ? measuredInfo : "measured: " + measuredInfo);
+                        return;
+                    }
+                    double p = realPeriodNs();
+                    for (int k : LT_VERIFY_K) {
+                        if (k > measured.e[measured.e.length - 1] / p + 1) continue;   // beyond the sensor's longest
+                        add(k, LT_VERIFY_N, 1, measured.exposureNs(k, p) + LONG_HALF_LINE_NS);   // as in resolveLong
+                    }
+                    since = LT_GAP_LONG;
+                } else {
+                    finish("ok");
+                    return;
+                }
+            }
+            int[] s = steps.get(step);
+            if (since < (s[0] == 0 && step > 0 ? LT_GAP_MARKER : LT_GAP_LONG)) return;
+            double p = realPeriodNs();
+            if (p <= 0) return;
+            long now = SystemClock.elapsedRealtimeNanos();
+            double at = lastEnd + LongCal.PHASE * p;
+            while (at < now + 4_000_000L) at += p;
+            final int i = step;
+            waiting = true;
+            waitFrames = 0;
+            final long atNs = Math.round(at);
+            handler.postDelayed(() -> submit(i, atNs), Math.max(0, (atNs - now) / 1_000_000L));
+        }
+
+        void submit(int i, long atNs) {
+            if (done) return;
+            Settings a = active;
+            if (a == null || session == null) {
+                finish("camera stopped");
+                return;
+            }
+            // the postDelayed timer has ms steps: wait the last part (< 1 ms) here
+            while (SystemClock.elapsedRealtimeNanos() < atNs - 200_000L) Thread.yield();
+            try {
+                int[] s = steps.get(i);
+                CaptureRequest[] r = new CaptureRequest[s[1]];
+                long e = 0;
+                if (s[0] == 0) {
+                    r[0] = buildRequest(a, a.periodNs + trimNs, tagOf(i, 0));   // exactly a stream frame (incl. the trim)
+                } else {
+                    double p = realPeriodNs();
+                    e = stepExp.get(i) > 0 ? stepExp.get(i) : Math.round(s[0] * p);
+                    long e0 = Math.min(a.exposureNs, a.periodNs - EXPOSURE_MARGIN_NS);
+                    int iso = (int) Math.max(isoMin, Math.min(a.iso, Math.round(a.iso * (double) e0 / e)));
+                    stepExp.set(i, e);
+                    for (int c = 0; c < s[1]; c++) r[c] = buildRequest(a, a.periodNs + trimNs, tagOf(i, c), e, iso);
+                }
+                subNs.set(i, SystemClock.elapsedRealtimeNanos());
+                for (CaptureRequest q : r) session.capture(q, callback, handler);
+                sb.append("Q;").append(tagOf(i, 0)).append(';').append(subNs.get(i)).append(';').append(s[0]).append(';')
+                        .append(s[1]).append(';').append(e).append('\n');
+            } catch (Exception ex) {
+                finish("error " + ex);
+            }
+        }
+
+        void finish(String why) {
+            if (done) return;
+            done = true;
+            stepHoldUntilNs = 0;
+            LongCal cal = null;
+            String msg;
+            if (!"ok".equals(why)) {
+                msg = "failed: " + why;
+            } else {
+                String v = verify();
+                if (v == null) {
+                    cal = measured;
+                    msg = measured.text() + " - VERIFIED (" + lastVerify + "); " + measuredInfo;
+                } else {
+                    msg = "failed: verification: " + v + "; measured " + measured.text() + "; " + measuredInfo;
+                }
+            }
+            sb.append("# end: ").append(why).append("\n# result: ").append(msg).append('\n');
+            try {
+                Downloads.Out out = Downloads.open(ctx, "Info/" + Downloads.fileName("longtest", "csv"), "text/csv");
+                out.stream.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                out.stream.close();
+            } catch (Exception ignored) {
+            }
+            cb.done(cal, msg);
+        }
+
+        private java.util.ArrayList<long[]> sortedFrames() {
+            java.util.ArrayList<long[]> f = new java.util.ArrayList<>(fr);
+            java.util.Collections.sort(f, (x, y) -> Long.compare(x[0], y[0]));
+            return f;
+        }
+
+        private double period(java.util.ArrayList<long[]> f) {
+            Settings a = active;
+            double nom = a != null ? a.periodNs : realPeriodNs();
+            java.util.ArrayList<Double> iv = new java.util.ArrayList<>();
+            for (int q = 1; q < f.size(); q++) {
+                if (f.get(q)[2] >= 0 || f.get(q - 1)[2] >= 0) continue;
+                double d = f.get(q)[0] - f.get(q - 1)[0];
+                if (d > 0.9 * nom && d < 1.1 * nom) iv.add(d);
+            }
+            if (iv.size() < 20) return 0;
+            java.util.Collections.sort(iv);
+            return iv.get(iv.size() / 2);
+        }
+
+        private int indexOf(java.util.ArrayList<long[]> f, int code) {
+            for (int q = 0; q < f.size(); q++) if (f.get(q)[2] == code) return q;
+            return -1;
+        }
+
+        /** frames from the last exposure end before the request of step i to its first frame, -1 = unknown */
+        private int latencyOf(java.util.ArrayList<long[]> f, int i) {
+            int idx = indexOf(f, i);
+            if (idx < 0 || subNs.get(i) == 0) return -1;
+            int j = -1;
+            for (int q = 0; q < idx; q++) if (f.get(q)[0] + f.get(q)[1] <= subNs.get(i)) j = q;
+            return j < 0 ? -1 : idx - j;
+        }
+
+        /** markers + pairs -> {LongCal or null, message} */
+        Object[] analyse() {
+            java.util.ArrayList<long[]> f = sortedFrames();
+            double p = period(f);
+            if (p <= 0) return new Object[]{null, "failed: too few stream frames"};
+            int[] latN = new int[64];
+            StringBuilder lats = new StringBuilder(), xs = new StringBuilder();
+            java.util.ArrayList<long[]> pts = new java.util.ArrayList<>();
+            int tailYes = 0, pairs = 0;
+            for (int i = 0; i < steps.size(); i++) {
+                int[] s = steps.get(i);
+                if (s[2] != 0) continue;
+                int lat = latencyOf(f, i);
+                if (lat > 0 && lat < latN.length) latN[lat]++;
+                if (lat >= 0) lats.append(lats.length() > 0 ? "," : "").append(lat);
+                if (s[0] == 0) continue;
+                // dev12j: the FIRST long frame's start jitters (green 7a up to 0.6 ms) -> the 2nd to the 3rd
+                int a0 = indexOf(f, i), a = indexOf(f, 100 + i), b = indexOf(f, 200 + i);
+                if (a0 < 0 || a != a0 + 1 || b != a + 1) {
+                    xs.append(String.format(Locale.US, "; k %d: frames %s", s[0], a0 < 0 || a < 0 || b < 0 ? "missing"
+                            : "not back to back"));
+                    continue;
+                }
+                long e = f.get(a)[1], len = f.get(b)[0] - f.get(a)[0];
+                double tp = b + 1 < f.size() && f.get(b + 1)[2] < 0 ? (f.get(b + 1)[0] - f.get(b)[0]) / p - s[0] : Double.NaN;
+                long tl = Double.isNaN(tp) ? 0 : Math.round(tp) - 1;
+                if (tl >= 2) tailYes++;
+                pairs++;
+                pts.add(new long[]{e, len});
+                xs.append(String.format(Locale.US, "; k %d: exposure %.3f ms, length %.3f ms (%+.3f), tail %d periods",
+                        s[0], e / 1e6, len / 1e6, (len - e) / 1e6, tl));
+                xs.append(String.format(Locale.US, " (1st frame %+.3f)", (f.get(a)[0] - f.get(a0)[0] - len) / 1e6));
+            }
+            int lat = 0;
+            for (int q = 1; q < latN.length; q++) if (latN[q] > 0 && latN[q] >= latN[lat]) lat = q;
+            String info = String.format(Locale.US, "period %.1f us, latencies %s%s", p / 1e3, lats, xs);
+            if (lat == 0 || latN[lat] < 4) return new Object[]{null, "latency unclear (" + info + ")"};
+            // dev12n (user 2026-12-15, Beam Pro: 4 or 5 frames at random, the same request phase): a camera whose
+            // delay is not constant can not land long frames together with another phone - a clear reason, no
+            // values (one outlier is fine: Pixel 4 had 7,..,6,..,7)
+            int tot = 0;
+            StringBuilder dl = new StringBuilder();
+            for (int q = 1; q < latN.length; q++) {
+                if (latN[q] == 0) continue;
+                tot += latN[q];
+                dl.append(dl.length() > 0 ? " or " : "").append(q);
+            }
+            if (latN[lat] < 0.8 * tot) {
+                return new Object[]{null, String.format(Locale.US, "this camera's delay is not constant (%s frames at "
+                        + "random) - long frames can not land together: not used on this phone%s | %s", dl,
+                        maxE < 1_000_000_000L ? String.format(Locale.US, " (longest exposure also only %.2f s)", maxE / 1e9) : "",
+                        info)};
+            }
+            if (pts.size() < 3 || pts.size() < LT_K.length - 1) return new Object[]{null, "only " + pts.size()
+                    + " long-frame pairs measured (" + info + ")"};
+            java.util.Collections.sort(pts, (x, y) -> Long.compare(x[0], y[0]));
+            long[] e = new long[pts.size()], l = new long[pts.size()];
+            for (int q = 0; q < e.length; q++) {
+                e[q] = pts.get(q)[0];
+                l[q] = pts.get(q)[1];
+            }
+            LongCal c = new LongCal(lat, tailYes * 2 > pairs, e, l);
+            if (!c.plausible()) return new Object[]{null, "implausible table " + c.text() + " (" + info + ")"};
+            return new Object[]{c, info};
+        }
+
+        String lastVerify = "";
+
+        /** The verification blocks: null = passed, else why not. */
+        String verify() {
+            java.util.ArrayList<long[]> f = sortedFrames();
+            double p = period(f);
+            if (p <= 0) return "too few stream frames";
+            StringBuilder vs = new StringBuilder();
+            int blocks = 0;
+            String bad = null;
+            for (int i = 0; i < steps.size(); i++) {
+                int[] s = steps.get(i);
+                if (s[2] == 0) continue;
+                blocks++;
+                int lat = latencyOf(f, i);
+                vs.append(String.format(Locale.US, "%sk %d: latency %d, lengths", vs.length() > 0 ? "; " : "", s[0], lat));
+                if (lat != measured.lat && bad == null) bad = String.format(Locale.US, "k %d block: latency %d, measured %d",
+                        s[0], lat, measured.lat);
+                // dev12j: the MEAN error per frame within allowNs (it adds up over a block), each frame within JITTER_NS
+                double sum = 0, allow = LongCal.allowNs(s[0], p);
+                int n = 0;
+                for (int c = 1; c < s[1]; c++) {
+                    int a = indexOf(f, 100 * (c - 1) + i), b = indexOf(f, 100 * c + i);
+                    if (a < 0 || b != a + 1) {
+                        vs.append(" missing");
+                        if (bad == null) bad = "k " + s[0] + " block: frame missing or not back to back";
+                        continue;
+                    }
+                    double err = f.get(b)[0] - f.get(a)[0] - s[0] * p;
+                    vs.append(String.format(Locale.US, " %+.3f ms", err / 1e6));
+                    sum += err;
+                    n++;
+                    if (Math.abs(err) > LongCal.JITTER_NS && bad == null) {
+                        bad = String.format(Locale.US, "k %d block: a frame %+.3f ms off its planned length (limit %.1f ms)",
+                                s[0], err / 1e6, LongCal.JITTER_NS / 1e6);
+                    }
+                }
+                if (n > 0) {
+                    vs.append(String.format(Locale.US, ", mean %+.3f ms (limit %.3f)", sum / n / 1e6, allow / 1e6));
+                    if (Math.abs(sum / n) > allow && bad == null) bad = String.format(Locale.US,
+                            "k %d block: frames %+.3f ms off their planned length (limit %.3f ms)", s[0], sum / n / 1e6, allow / 1e6);
+                }
+            }
+            lastVerify = vs.toString();
+            if (blocks == 0) return "no verification block";
+            return bad == null ? null : bad + " (" + lastVerify + ")";
+        }
+    }
+
+    // ------------------------------------------------------------------ V0.207 dev03: latency probe (TEST)
+
+    /** TEST BUILD: after every HDR+ burst, measure the request-to-frame latency (markers + two long frames). */
+    static final boolean LATENCY_PROBE = false;    // off (test builds only: V0.207 dev03..dev05b, V0.208 dev10)
+    static final int PROBE_START = 30, PROBE_MARKERS = 10, PROBE_SPACING = 3, PROBE_LONG = 2;
+    /**
+     * dev05: 7a (dev04): a frame lasts max(previous request's frame duration, own exposure + ~0.38 ms). So a long
+     * frame keeps the NORMAL frame duration and gets exposure = k periods - 0.38 ms: the frame then lasts exactly
+     * k periods and the next one is normal. X0 = 8 periods, X1 = 4 periods (two points for the overhead).
+     */
+    static final int[] PROBE_LONG_PERIODS = {8, 4};
+    static final long PROBE_OVH_NS = 449_000L;      // dev05b: measured (dev05: 0.448 / 0.449 ms)
+    /** where the long frames are submitted (periods after T, phase 0.5) */
+    static final double[] PROBE_LONG_AT = {62.5, 84.5};
+    private volatile LatencyProbe probe;
+
+    /** Collects the submits and every frame result of one probe; writes Info/latency_<seq>_...csv. */
+    private static final class LatencyProbe {
+        final android.content.Context ctx;
+        final int seq;
+        final long targetMaster, periodNs;
+        final LedCapture.Clock clock;
+        final StringBuilder sb = new StringBuilder();
+        final long startNs = SystemClock.elapsedRealtimeNanos();
+        int pending = PROBE_MARKERS + PROBE_LONG;
+        int after = -1;                              // frames still logged after the last tagged one
+        boolean done;
+        long lastTs;                                 // dev05b: the real frame period from the normal frames
+        final double[] iv = new double[60];
+        int ivN;
+
+        /** Median interval of the recent normal frames (local clock), 0 if too few. */
+        synchronized double measuredPeriod() {
+            int n = Math.min(ivN, iv.length);
+            if (n < 10) return 0;
+            double[] v = java.util.Arrays.copyOf(iv, n);
+            java.util.Arrays.sort(v);
+            return n % 2 == 1 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+        }
+
+        LatencyProbe(android.content.Context ctx, int seq, long targetMaster, LedCapture.Clock clock, long periodNs) {
+            this.ctx = ctx;
+            this.seq = seq;
+            this.targetMaster = targetMaster;
+            this.clock = clock;
+            this.periodNs = periodNs;
+            sb.append("# latency probe, burst #").append(seq).append(", ").append(android.os.Build.MODEL)
+                    .append(", period ").append(periodNs).append(" ns, T ").append(targetMaster).append('\n');
+            sb.append("# Q;tag;submitLocalNs;submitMasterNs;plannedPhase\n");
+            sb.append("# F;frameNumber;tag;sensorTsLocalNs;sensorTsMasterNs;exposureNs;frameDurationNs;iso;resultLocalNs\n");
+        }
+
+        synchronized void submit(String tag, long localNs, double planned) {
+            sb.append(String.format(Locale.US, "Q;%s;%d;%d;%.3f\n", tag, localNs, clock.toMaster(localNs), planned));
+        }
+
+        synchronized void frame(long fn, String tag, long ts, long exp, long dur, int iso) {
+            if (done) return;
+            sb.append(String.format(Locale.US, "F;%d;%s;%d;%d;%d;%d;%d;%d\n", fn, tag, ts, clock.toMaster(ts), exp, dur, iso,
+                    SystemClock.elapsedRealtimeNanos()));
+            if (lastTs != 0 && !tag.startsWith("X")) {
+                double d = ts - lastTs;
+                if (d > 0.9 * periodNs && d < 1.1 * periodNs) iv[ivN++ % iv.length] = d;
+            }
+            lastTs = tag.startsWith("X") ? 0 : ts;
+            if (tag.startsWith("P") || tag.startsWith("X")) {
+                if (--pending <= 0) after = 40;
+            } else if (after > 0 && --after == 0) {
+                finish("ok");
+            }
+            if (SystemClock.elapsedRealtimeNanos() - startNs > 10_000_000_000L) finish("timeout, " + pending + " missing");
+        }
+
+        synchronized void finish(String why) {
+            if (done) return;
+            done = true;
+            sb.append("# end: ").append(why).append('\n');
+            try {
+                Downloads.Out out = Downloads.open(ctx, "Info/" + Downloads.fileName("latency_" + seq, "csv"), "text/csv");
+                out.stream.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                out.stream.close();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /**
+     * Markers P0..P9: requests identical to the stream's, submitted at frame phases 5 % .. 95 %, 3 frames
+     * apart, starting 30 periods after T (after the burst window). Then X0 / X1: RAW-only long frames of 8 / 4
+     * stream periods (normal frame duration, exposure k periods - overhead), submitted at phase 50 % (dev05:
+     * does the stream stay exactly on the grid, no CAMERA correction?).
+     */
+    private void startLatencyProbe(android.content.Context ctx, int seq, long targetMaster, LedCapture.Clock clock, long periodNs) {
+        if (probe != null && !probe.done) return;
+        LatencyProbe lp = new LatencyProbe(ctx, seq, targetMaster, clock, periodNs);
+        probe = lp;
+        long nowM = clock.toMaster(SystemClock.elapsedRealtimeNanos());
+        if (nowM == Long.MIN_VALUE) {
+            lp.finish("no master clock");
+            return;
+        }
+        for (int m = 0; m < PROBE_MARKERS + PROBE_LONG; m++) {
+            final boolean isLong = m >= PROBE_MARKERS;
+            final double planned = isLong ? 0.5 : 0.05 + 0.1 * m;
+            double at = isLong ? PROBE_LONG_AT[m - PROBE_MARKERS] : PROBE_START + PROBE_SPACING * m + planned;
+            long waitMs = Math.max(0, (targetMaster + Math.round(at * periodNs) - nowM) / 1_000_000L);
+            final int mm = m;
+            handler.postDelayed(() -> {
+                Settings a = active;
+                if (probe != lp || lp.done) return;
+                if (a == null || session == null) {
+                    lp.finish("no session");
+                    return;
+                }
+                try {
+                    if (!isLong) {
+                        CaptureRequest r = buildRequest(a, a.periodNs, "P" + mm);
+                        lp.submit("P" + mm, SystemClock.elapsedRealtimeNanos(), planned);
+                        session.capture(r, callback, handler);
+                    } else if (rawReader != null) {
+                        int j = mm - PROBE_MARKERS;
+                        long per = a.periodNs + trimNs;
+                        double real = lp.measuredPeriod();    // dev05b: the sensor's real period (33.547 vs 33.557 ms)
+                        if (real <= 0) {
+                            lp.finish("no measured period");
+                            return;
+                        }
+                        long exp = Math.round(PROBE_LONG_PERIODS[j] * real) - PROBE_OVH_NS;
+                        CaptureRequest r = buildRequest(a, per, "X" + j, exp, a.iso);
+                        lp.submit("X" + j, SystemClock.elapsedRealtimeNanos(), planned);
+                        synchronized (lp) {
+                            lp.sb.append("# long frame X").append(j).append(": ").append(PROBE_LONG_PERIODS[j])
+                                    .append(" periods, duration ").append(per).append(" ns, exposure ").append(exp)
+                                    .append(" ns, trim ").append(trimNs).append(" ns, measured period ")
+                                    .append(String.format(Locale.US, "%.1f", real)).append(" ns\n");
+                        }
+                        session.capture(r, callback, handler);
+                    } else {
+                        lp.finish("no RAW stream");
+                    }
+                } catch (Exception e) {
+                    lp.finish("error " + e);
+                }
+            }, waitMs);
+        }
     }
 
     /** Photo mode: optical stabilisation on (if the lens has it); video: the camera's default. */
@@ -1849,6 +2982,11 @@ final class SyncCamera {
     private void refreshRepeating() {
         Settings a = active;
         if (session == null || a == null) return;
+        // V0.205 dev02a (#114, green 7a): a look update from the CONTROL during an astro series set the preview as
+        // the repeating request; when the queue ran empty at the last frame the camera tried to switch to it
+        // ("reconfigureCamera: Can't idle device in 16.02 seconds") -> camera error 4, last frame lost. The
+        // preview comes back with the current look when the series ends (resumePreview)
+        if (astro != null || astroPending != null) return;
         try {
             session.setRepeatingRequest(buildRequest(a, a.periodNs, "R"), callback, handler);
         } catch (Exception ignored) {
@@ -1864,7 +3002,7 @@ final class SyncCamera {
             Settings a = active;
             android.graphics.Rect arr = chars == null ? null
                     : chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-            if (a == null || session == null || arr == null) return;
+            if (a == null || session == null || arr == null || astro != null || astroPending != null) return;   // dev02a: not during astro
             Integer so = chars.get(CameraCharacteristics.SENSOR_ORIENTATION);
             float nx, ny;
             switch (((so == null ? 0 : so) - displayDeg + 360) % 360) {
@@ -1990,12 +3128,15 @@ final class SyncCamera {
             if (cs != session) return;
             Object tag = request.getTag();
             AstroCapture asL = astro;                      // item 8: log the lead-in / spacer timing
-            if (asL != null && tag != null && tag.toString().startsWith("W")) {
+            if (asL != null && tag != null && (tag.toString().startsWith("W") || "Z".equals(tag.toString()))) {
                 asL.leadStarted(tag.toString(), asL.clock.toMaster(timestamp));
             }
             if (asL != null && tag != null && tag.toString().startsWith("A")) {   // countdown: real timing
                 try {
-                    asL.frameStarted(Integer.parseInt(tag.toString().substring(1)), asL.clock.toMaster(timestamp));
+                    int j = Integer.parseInt(tag.toString().substring(1));
+                    long tm = asL.clock.toMaster(timestamp);
+                    asL.frameStarted(j, tm);
+                    if (astroLoop == asL) astroLoopStarted(asL, j, tm);
                 } catch (NumberFormatException ignored) {
                 }
             }
@@ -2010,7 +3151,9 @@ final class SyncCamera {
             AstroCapture as = astro;
             if (as != null && tag != null && tag.toString().startsWith("A")) {
                 try {
-                    as.frameFailed(Integer.parseInt(tag.toString().substring(1)));
+                    int j = Integer.parseInt(tag.toString().substring(1));
+                    as.frameFailed(j);
+                    if (astroLoop == as) astroLoopStarted(as, j, Long.MIN_VALUE);   // dev02: the chain goes on
                 } catch (NumberFormatException ignored) {
                     // not an astro tag
                 }
@@ -2026,18 +3169,41 @@ final class SyncCamera {
             Object tag = request.getTag();
             String t = tag == null ? "?" : tag.toString();
             AstroCapture asR = astro;
-            if (asR != null && t.startsWith("W")) {
+            if (asR != null && (t.startsWith("W") || "Z".equals(t))) {
                 Long ex = result.get(CaptureResult.SENSOR_EXPOSURE_TIME), fd = result.get(CaptureResult.SENSOR_FRAME_DURATION);
                 asR.leadResult(t, ex == null ? -1 : ex, fd == null ? -1 : fd,
                         request.get(CaptureRequest.SENSOR_EXPOSURE_TIME), request.get(CaptureRequest.SENSOR_FRAME_DURATION));
             }
-            RawLevels lv = RawLevels.of(chars, result);     // dev03: the frame's real RAW levels
+            CaptureResult rr = rawResult(result);            // V0.204 dev02: the RAW sensor's own result
+            RawLevels lv = RawLevels.of(rawChars != null ? rawChars : chars, rr);     // dev03: the frame's real RAW levels
             rawLevels = lv;
             PhotoBurst.lastLevels = lv;
             Long fexp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
             frameExposureNs = fexp == null ? 0 : fexp;    // 2026-11-29 (#43): phase at the END of the exposure
+            Integer fiso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+            frameIso = fiso == null ? 0 : fiso;           // dev08b: AE waits for frames at the new exposure
             Long fdur = result.get(CaptureResult.SENSOR_FRAME_DURATION);
             frameDurationNs = fdur == null ? 0 : fdur;    // DEVELOPMENT log (#46)
+            if (t.startsWith("R")) {                      // dev06: the sensor's real period (7a 33.547 vs 33.557 ms)
+                long lt = lastRTs;
+                lastRTs = ts;
+                if (lt != 0 && frameDurationNs > 0) {
+                    double d = ts - lt;
+                    if (d > 0.9 * frameDurationNs && d < 1.1 * frameDurationNs) {
+                        synchronized (realIv) {
+                            realIv[realIvN++ % realIv.length] = d;
+                        }
+                    }
+                }
+            } else {
+                lastRTs = 0;
+            }
+            LatencyProbe lp = probe;
+            if (lp != null) lp.frame(result.getFrameNumber(), t, ts, frameExposureNs, frameDurationNs,
+                    fiso == null ? 0 : fiso);
+            LongTest ltest = longTest;                    // V0.208 dev12
+            if (ltest != null && !ltest.done) ltest.frame(t, ts, frameExposureNs);
+            blockShift(t, ts);
             Long fskew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
             frameSkewNs = fskew == null ? 0 : fskew;
             Float ffd = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
@@ -2047,9 +3213,9 @@ final class SyncCamera {
             listener.onFrame(ts, t);
             onLookResult(request, result);
             PhotoCapture ph = photo;
-            if (photoWindow && ph != null) ph.onResult(ts, result);
+            if (photoWindow && ph != null) ph.onResult(ts, rr);
             Settings act = active;
-            if (act != null && act.burst()) burstResults.put(ts, result);
+            if (act != null && act.burst()) burstResults.put(ts, rr);
             if (photoWindow && ph != null) {
                 // window: from now until two frames after T (or 3 s as a safety limit)
                 long tm = ph.clock.toMaster(ts);

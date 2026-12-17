@@ -10,8 +10,8 @@ android {
         applicationId 'com.crunchy3d.synccamphone'
         minSdk 29          // 2026-12-02 (user): Android 10+ only; older phones get "not compatible" at install
         targetSdk 34
-        versionCode 109
-        versionName '0.109'
+        versionCode 211
+        versionName '0.211'
     }
 
     // V0.109 (user 2026-12-05): two versions from one source.
