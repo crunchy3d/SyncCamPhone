@@ -3,37 +3,51 @@
 Synchronised (genlocked) stereo photos and videos with two (or more) Android phones.
 
 One phone is the **CONTROL** phone; the other phones are **camera phones** that follow it. The phones share
-a common clock over Wi-Fi and take each photo, and record each video frame, at the same moment - typically
-within a few hundredths of a millisecond. The left and right files can then be combined into 3D photos or
-videos with any stereo software (for example with [StereoMate](https://github.com/crunchy3d/StereoMate/)).
+a common clock over Wi-Fi and take each photo, and record each video frame, at the same moment. The left and
+right files can then be combined into 3D photos or videos with any stereo software (for example with
+[StereoMate](https://github.com/crunchy3d/StereoMate/)).
 
-![Two Pixel 7a on a stereo bar, both showing a green SYNC of about 20 µs](docs/synched_phones.jpg)
+How exact is it? The green **SYNC ±N µs** on the screen is the app's own estimate, including its uncertainty.
+Measured with a fast LED, two phones of the same model are usually about 0.2-0.35 ms apart, because Wi-Fi
+messages do not take exactly the same time in both directions; with this asymmetry measured and entered
+(SYSTEM > LED test), about ±0.05 ms was reached. Both are far below one video frame (33 ms).
 
-*Two Pixel 7a on a stereo bar, synchronised within about 20 µs (left: CONTROL + CAMERA, right: CAMERA).*
+![Two Pixel 10 Pro on a stereo bar with a green SYNC](docs/synched_phones_10pro.jpg)
+
+*Two Pixel 10 Pro on a stereo bar (left: CONTROL + CAMERA, right: CAMERA). The green line is the leveller.*
 
 ![CONTROL phone in photo mode](docs/screenshot.jpg)
 
 ## Features
 
-- **Stereo photos**: JPEG, RAW (DNG) or both, with the same exposure, white balance and focus on all phones
-- **HDR** and automatic **Night** averaging, merged on the phone (GPU)
-- **Astro**: long exposure series (up to 16 s frames) on a tripod
-- **Time-lapse**: synchronised stereo photos at a fixed interval
+- **Stereo photos**: **JPEG**, optionally with the camera's raw **DNG**, with the same exposure, white balance
+  and focus on all phones
+- **HDR+**: 3 to 15 frames of the same exposure from around the press, merged on the phone's graphics chip into
+  one photo with less noise and more detail in the bright and dark parts; moving objects come from one frame,
+  so they stay sharp; in low light a few longer frames are added (tripod, or handheld with lens stabilisation)
+- **Astro**: long exposure series (up to 16 s frames) on a tripod, all phones starting within about 1 ms
+- **DNG** files losslessly compressed, with the app's JPEG as preview and the colour data for raw editors
+- **Self-timer** and **Time-lapse** (exposure locked, smoothed, or keeping the shutter time)
+- **Leveller**: a horizon line and the tilt of each phone on its screen, with the left - right difference
+- A shot is taken only when all phones are in sync (it waits up to 8 s)
 - **Stereo video** up to 4K, frame-locked between the phones, with sound; VBR or CBR; a lost camera frame is
   reported (or optionally filled), so both eyes keep the same frame count
 - **Viewer**: swipe through the photos and videos of each phone, with zoom and video playback
+- **Troubleshooting tests** for other phone models (Probe, Long-frame test, LED test)
 - **Anti-flicker** (50 / 60 Hz) against stripes under mains lamps, in photos and videos
 - **Lenses**: main, ultra-wide, telephoto and front camera, and both main lenses of the Xreal Beam Pro, chosen
   on the CONTROL phone
 - **Shutter buttons**: a Bluetooth selfie remote, a keyboard or a foot pedal can release all phones
   (Settings > SYSTEM > Hardware keys as shutter)
 - **MONO** mode for a single phone
+- **Reset & backup**: save, load and reset the settings and the calibrations of each phone as text files
+  (Settings > SYSTEM); the timestamp and sound offsets are kept per phone
 - **Remote trigger** (experimental, full version only): presses the shutter of Google Camera, Blackmagic
   Camera or other camera apps on all phones at the same moment
 
 ## Phones
 
-Tested with **Google Pixel 7a** (recommended), **Pixel 10 Pro**, **Pixel 4** and **Xreal Beam Pro** (left or right
+Tested with **Google Pixel 7a**, **Pixel 10 Pro**, **Pixel 4** and **Xreal Beam Pro** (left or right
 lens). Two phones of the same model give the best stereo pairs. Different models are synchronised as well (tested:
 Pixel 4 with Xreal Beam Pro), but their lenses differ and the brightness of the two pictures can differ
 considerably. SyncCamPhone needs **Android 10** or newer. Other phones may work if their camera allows manual frame
@@ -41,7 +55,7 @@ timing - **Probe (camera tests) -> Timing test** in the app tells you.
 
 ## Download and install
 
-1. Download `SyncCamPhone_V0_109.apk` from the [Releases](../../releases) page on each phone.
+1. Download `SyncCamPhone_V0_211.apk` from the [Releases](../../releases) page on each phone.
 2. Download it with **Chrome** and open it from Chrome's download message; allow Chrome to "install unknown
    apps" when Android asks. (Opening the APK in Files by Google or Firefox may end with "The app wasn't
    installed" on some phones.)
@@ -66,18 +80,23 @@ but use the same version on all phones of a pair.
 Development test versions (newer, but less tested than the releases) are available at
 [mega.nz](https://mega.nz/folder/q6BygQKC#CWpQsq2VRka-N665Amcztg).
 
-Read the **[User Manual (PDF)](docs/SyncCamPhone_User_Manual_V0_109.pdf)** before the first use. Also in
-[German](docs/SyncCamPhone_User_Manual_V0_109_DE.pdf), [French](docs/SyncCamPhone_User_Manual_V0_109_FR.pdf),
-[Dutch](docs/SyncCamPhone_User_Manual_V0_109_NL.pdf), [Slovene](docs/SyncCamPhone_User_Manual_V0_109_SL.pdf),
-[Chinese (Simplified)](docs/SyncCamPhone_User_Manual_V0_109_ZH.pdf) and
-[Japanese](docs/SyncCamPhone_User_Manual_V0_109_JA.pdf) (the app itself is in English; the manuals keep its button and setting names in English).
+Read the **[User Manual (PDF)](docs/SyncCamPhone_User_Manual_V0_211_EN.pdf)** before the first use. Also in
+[German](docs/SyncCamPhone_User_Manual_V0_211_DE.pdf), [French](docs/SyncCamPhone_User_Manual_V0_211_FR.pdf),
+[Dutch](docs/SyncCamPhone_User_Manual_V0_211_NL.pdf), [Slovene](docs/SyncCamPhone_User_Manual_V0_211_SI.pdf),
+[Spanish](docs/SyncCamPhone_User_Manual_V0_211_ES.pdf), [Czech](docs/SyncCamPhone_User_Manual_V0_211_CZ.pdf),
+[Chinese (Simplified)](docs/SyncCamPhone_User_Manual_V0_211_CN.pdf),
+[Japanese](docs/SyncCamPhone_User_Manual_V0_211_JP.pdf) and [Korean](docs/SyncCamPhone_User_Manual_V0_211_KR.pdf)
+(the app itself is in English; the manuals keep its button and setting names in English).
+
+What is new since V0.109: [Changes V0.109 to V0.211](docs/Changes_V0_109_to_V0_211.md).
 
 ## Quick start
 
-1. Turn on the Wi-Fi hotspot on the CONTROL + CAMERA (or CONTROL only) phone and connect the camera
-   phones to it.
+1. On one phone (CONTROL or CAMERA) turn off Wi-Fi and turn on the Wi-Fi hotspot; connect the other
+   phones to it. No internet is needed.
 2. Start the app on all phones: **CONTROL + CAMERA** on one, **CAMERA** on the other.
 3. Choose the camera position (LEFT / RIGHT) and wait for the green **SYNC**.
+4. For HDR+ long frames in low light, run Settings > SYSTEM > **Long-frame test** once (all phones).
 
 Photos and videos are saved in `Download/SyncCamPhone` on every phone, with names ending in `-l` / `-r`.
 
@@ -106,12 +125,17 @@ The manual is generated with Python (ReportLab, Pillow): `python docs/manual/mak
 
 - The phones estimate their clock offsets and drift from UDP round trips (a least-squares fit over the fastest
   exchanges); the Wi-Fi of every phone is kept awake (low-latency lock).
+- Each camera phone remembers the clock drift measured against each CONTROL phone (the pieces of the last 10
+  minutes combined, kept until the next measurement; the CONTROL phone keeps the opposite value, for a role
+  swap). The fit starts from it, so a known pair is in sync within seconds.
 - Every camera runs with manual exposure and a fixed frame duration; the frame phase is steered by briefly
   changing `SENSOR_FRAME_DURATION` (as in Google's libsoftwaresync / RecSync), so the frames of all phones
   start at the same time. A rate term trims each camera's own frame period, so cameras whose frames run
   slightly long or short (also other models) stay aligned.
 - A photo uses the frame closest to the agreed moment on every phone; the time difference is reported after
-  each photo.
+  each photo. The shutter waits until all phones are in sync (up to 8 s), otherwise no photo is taken.
+- HDR+ long frames: each phone measures once when its long frames start and how long they last (Long-frame
+  test), so the long frames of all phones land together.
 
 ## Authors
 
