@@ -2,7 +2,7 @@
 
 Usage: python docs/manual/annotate.py            (screenshots -> docs/manual/img)
        python docs/manual/make_manual.py         -> English manual
-       python docs/manual/make_manual.py de      -> German (lang/de.json); also fr, nl, sl
+       python docs/manual/make_manual.py de      -> German (lang/de.json); also fr, nl, sl, zh, ja, es, ko, cs
        python docs/manual/make_manual.py all     -> all languages
        python docs/manual/make_manual.py extract -> lang/strings_en.json (all English strings)
 Authors: Damir Vrancic and Claude
@@ -25,8 +25,9 @@ from reportlab.platypus.tableofcontents import TableOfContents
 
 HERE = Path(__file__).resolve().parent
 IMG = HERE / 'img'
-OUT_BASE = 'SyncCamPhone_User_Manual_V0_109'
-LANGS = ['de', 'fr', 'nl', 'sl', 'zh', 'ja']
+OUT_BASE = 'SyncCamPhone_User_Manual_V0_211'
+LANGS = ['de', 'fr', 'nl', 'sl', 'zh', 'ja', 'es', 'ko', 'cs']
+SUFFIX = {'sl': 'SI', 'zh': 'CN', 'ja': 'JP', 'cs': 'CZ', 'ko': 'KR'}  # V0.211: file name endings = ISO 3166-1 country codes
 TR = {}          # English -> translation of the current language
 SEEN = []        # English strings in build order (extract mode)
 MISSING = []
@@ -51,7 +52,8 @@ FONTS = Path('C:/Windows/Fonts')
 # these: the regular face); registered under the same names, so the styles stay unchanged
 FONT_FILES = {'en': ('calibri.ttf', 'calibrib.ttf', 'calibrii.ttf'),
               'zh': ('msyh.ttc', 'msyhbd.ttc', 'msyh.ttc'),
-              'ja': ('YuGothM.ttc', 'YuGothB.ttc', 'YuGothM.ttc')}
+              'ja': ('YuGothM.ttc', 'YuGothB.ttc', 'YuGothM.ttc'),
+              'ko': ('malgun.ttf', 'malgunbd.ttf', 'malgun.ttf')}
 CJK = ('zh', 'ja')
 
 
@@ -129,7 +131,7 @@ def set_fonts(lang):
 
 
 
-VERSION = 'Version V0.109 – December 2026'
+VERSION = 'Version V0.211 – December 2026'
 INK = colors.HexColor('#1F2933')
 ACCENT = colors.HexColor('#1F5A96')
 MUTED = colors.HexColor('#5F6B7A')
@@ -213,6 +215,8 @@ def table(rows, widths, head=True, bold_first=True):
 
 def img(name, width):
     path = IMG / (name + '.jpg')
+    if not path.exists():  # draft: screenshot not taken yet
+        return Paragraph('[screenshot %s]' % name, S['center'])
     from PIL import Image as PI
     w, h = PI.open(path).size
     im = Image(str(path), width=width, height=width * h / w)
@@ -257,7 +261,7 @@ def on_page(c, doc):
     c.saveState()
     c.setFont(F(), 8.5)
     c.setFillColor(MUTED)
-    c.drawString(20 * mm, 12 * mm, t('SyncCamPhone V0.109 \u2013 User Manual'))
+    c.drawString(20 * mm, 12 * mm, t('SyncCamPhone V0.211 \u2013 User Manual'))
     c.drawRightString(190 * mm, 12 * mm, str(doc.page))
     c.setStrokeColor(RULE)
     c.setLineWidth(0.5)
@@ -296,40 +300,67 @@ def ch_intro():
         P('SyncCamPhone turns two (or more) Android phones into one stereo camera. One phone is the '
           '<b>CONTROL</b> phone: you operate everything from it. The other phones are <b>camera phones</b>: they '
           'follow the CONTROL phone. All phones take each photo, and record each video frame, at the same moment. '
-          'The left and right pictures can then be combined into a 3D photo or video with stereo software.'),
-        P('The phones agree on a common clock over Wi-Fi. For video, every camera keeps its frames in step '
-          'with the others. For photos, every phone uses the camera frame closest to the same moment. '
-          'Typical differences between the phones are a few hundredths of a millisecond.'),
-        pic('synched_phones', width=150 * mm, caption='Two Pixel 7a on a stereo bar, synchronised within about '
-                                                       '20 µs (left: CONTROL + CAMERA, right: CAMERA).'),
+          'The left and right images can then be combined into a 3D photo or video using stereo software such as '
+          'StereoMate (https://github.com/crunchy3d/StereoMate), or StereoPhoto Maker and StereoMovie Maker. The '
+          'most common setup for stereo photography is one phone as <b>CONTROL + CAMERA</b> and the other phone as '
+          '<b>CAMERA</b> only.'),
+        P('How does it work? Every phone has its own clock, and no two clocks run exactly alike. The phones '
+          'therefore keep sending short messages to each other over Wi-Fi and measure how long they take. From '
+          'this, each camera phone knows at any moment how far its clock is from the clock of the CONTROL phone, '
+          'so all phones share one common time. For video, every camera keeps its frames in sync with the others: '
+          'each frame starts at the same moment on all phones, like with professional genlocked cameras. For '
+          'photos, every phone uses the camera frame closest to the same moment.'),
+        P('The <b>SYNC ±N µs</b> shown on the screen is the app\'s own estimate, including its uncertainty. '
+          'Measured with a fast LED, the real difference between two phones of the same model is usually about '
+          '0.2–0.35 ms, because the Wi-Fi messages do not take exactly the same time in both directions. With '
+          'this asymmetry measured and entered (SYSTEM → LED test), about ±0.05 ms was reached. Both are far '
+          'below the duration of one video frame (33 ms).'),
+        pic('setup_10pro', width=150 * mm, caption='Two Pixel 10 Pro on a stereo bar (left: CONTROL + CAMERA, '
+                                                    'right: CAMERA). The CONTROL phone shows the estimated '
+                                                    'synchronisation including its uncertainty (SYNC ±26 µs), the '
+                                                    'CAMERA phone the estimate without the uncertainty under Phase '
+                                                    '(−1 µs). The green line is the leveller (chapter 7.4).'),
         P('What the app can do', 'h2'),
-        *bullets(['<b>Stereo photos</b>: JPEG, RAW (DNG) or both, with the same exposure, white balance and '
-                  'focus on all phones.',
-                  '<b>HDR photos</b>: a short burst of frames merged into one photo with more detail in the '
-                  'bright and dark parts. In dark scenes, extra frames are averaged automatically '
-                  '(<b>Night</b>).',
+        *bullets(['<b>Stereo photos</b>: <b>JPEG</b>, optionally with the camera\'s raw <b>DNG</b>, with the same '
+                  'exposure, white balance and focus on all phones.',
+                  '<b>HDR+</b>: 3 to 15 frames of the same exposure, taken around the moment of the press and '
+                  'merged in the phone into one photo with less noise and more detail in the bright and dark '
+                  'parts. In low light (on a tripod, or handheld on phones with lens stabilisation) a few '
+                  'longer frames are added for the shadows. Moving objects are taken from one frame, so they '
+                  'stay sharp.',
                   '<b>Astro</b>: a series of long exposures (up to 16 s per frame) on a tripod for night skies '
                   'and night landscapes.',
-                  '<b>Time-lapse</b>: synchronised stereo photos at a fixed interval.',
+                  '<b>Self-timer</b> and <b>time-lapse</b>: synchronised stereo photos after a countdown or at a '
+                  'fixed interval.',
+                  '<b>Leveller</b>: a horizon line and the tilt of every phone on its screen.',
                   '<b>Stereo video</b> up to 4K at 30 frames per second, with sound.',
                   '<b>Lenses</b>: main, ultra-wide, telephoto and front camera, and on the Xreal Beam Pro both main lenses '
-                  '(left and right), chosen on the CONTROL phone.',
-                  '<b>Shutter buttons</b>: a Bluetooth selfie remote, a keyboard or a foot pedal can release the '
-                  'shutter of all phones.',
+                  '(left or right separately), selected on the CONTROL phone. Some lenses are not available on '
+                  'certain phone models outside Video or JPEG mode.',
+                  '<b>Shutter buttons</b>: a Bluetooth selfie remote, the phone\'s volume buttons or a USB shutter '
+                  '(on some headphones) can also release the shutter on all phones.',
                   '<b>MONO</b>: the same photo and video modes on a single phone.',
+                  '<b>Backup</b>: settings and calibrations saved as files and loaded back, e.g. after a new '
+                  'installation.',
                   '<b>Remote trigger</b> (experimental, not in RE_SyncCamPhone): presses the shutter of Google '
                   'Camera or the record button of Blackmagic Camera on all phones at the same moment.']),
         P('What you need', 'h2'),
-        *bullets(['Two phones, best of the same model: <b>Google Pixel 7a</b> (recommended), <b>Pixel 10 Pro</b>, '
-                  '<b>Pixel 4</b>, or <b>Xreal Beam Pro</b> (its left or right lens). Other phones: the app finds their lenses by '
-                  'itself; <b>Probe → Timing test</b> shows whether a phone can be synchronised.',
+        *bullets(['Two phones of the same model, e.g. a pair of <b>Google Pixel 7a</b>, <b>Pixel 8 Pro</b>, '
+                  '<b>Pixel 10 Pro</b>, <b>Pixel 4</b> or <b>Xreal Beam Pro</b> (left or right lens). If you use '
+                  'different models, reliable synchronisation is not guaranteed and the real sync can differ from '
+                  'what is shown on the screen, so manual corrections in the settings are required. Other phones: '
+                  'the app finds their lenses by itself; <b>Probe → Timing test</b> shows whether a phone can be '
+                  'synchronised.',
                   '<b>Android 10</b> or newer on every phone.',
-                  'A stereo bar or rig that holds both phones side by side, in landscape, at the same height.',
+                  'A stereo bar or rig that holds both phones side by side, in landscape, at the same height. '
+                  'Because phones are thin, they can also overlap on the bar in some situations, although this is '
+                  'generally not recommended.',
                   'For Astro and time-lapse: a stable tripod.',
-                  'Wi-Fi: the CONTROL phone opens a hotspot and the camera phones connect to it. No internet is '
-                  'needed.']),
+                  'Wi-Fi: the CONTROL or a CAMERA phone creates a hotspot (with its Wi-Fi switched off) and the other '
+                  'phone(s) connect to it. No internet '
+                  'connection is needed. Alternatively, you can use the same Wi-Fi network in a house.']),
         tip('Use the same app version on all phones (shown on the start screen). The best stereo pairs come from '
-            'two phones of the same model. Different models can be combined too and are synchronised just as well '
+            'two phones of the same model. Different models can also be combined and synchronised '
             '(tested: Pixel 4 with Xreal Beam Pro), but their lenses differ, and the brightness of the two pictures '
             'can differ considerably: the sensors are not equally sensitive at the same exposure and ISO.'),
     ]
@@ -340,15 +371,16 @@ def ch_start():
              ['CONTROL + CAMERA', 'The phone you operate. It also takes the pictures of its own side. The usual '
                                   'choice for one phone of a stereo pair.'],
              ['CAMERA', 'The other phone(s). They follow the CONTROL phone; you do not need to touch them.'],
-             ['CONTROL only', 'Operates the cameras without taking pictures itself (e.g. a third phone as a '
-                              'remote control).'],
+             ['CONTROL only', 'Operates the cameras without taking pictures itself (e.g. using a third phone as '
+                              'a remote control). Note that it does not display any image on the screen.'],
              ['MONO camera', 'One phone alone, without stereo. Files go to the Mono folder.'],
              ['Probe (camera tests)', 'Technical camera tests (e.g. the timing test for a new phone model).']]
     return [
         h1('2. Installation and first start'),
         P('Installing', 'h2'),
-        P('The app is installed from a PC with USB debugging (developer options), or by opening the APK file on '
-          'the phone (allow "install unknown apps"). Start <b>SyncCamPhone</b> on every phone and allow the camera, '
+        P('The app is installed by opening the APK file on the phone (allow "install unknown apps"), or from a PC '
+          'with USB debugging (developer options) using a suitable program, like '
+          'https://github.com/crunchy3d/webusb-apk-installer. Start <b>SyncCamPhone</b> on every phone and allow the camera, '
           'microphone and photos permissions when Android asks. An update installs over the old version and keeps '
           'all settings and permissions. Test versions up to V0.101 (CamSyncProbe) are a separate app: '
           'uninstall them.'),
@@ -363,14 +395,18 @@ def ch_start():
         P('Both can be installed on the same phone, but only one may be open at a time. Use the same version on '
           'all phones of a pair.'),
         P('Connecting the phones', 'h2'),
-        *steps(['On the <b>CONTROL phone</b>: turn on the Wi-Fi hotspot in Android settings.',
-                'On every <b>camera phone</b>: connect to that hotspot.',
+        *steps(['On the <b>CONTROL</b> (or <b>CONTROL + CAMERA</b>) phone, turn off Wi-Fi and turn on the Wi-Fi hotspot '
+                'in the Android settings.',
+                'On each <b>CAMERA</b> phone, connect to that hotspot. Note that internet access is not required on '
+                'either phone.',
                 'Start SyncCamPhone on all phones and choose the role (below).']),
         warn('All phones must be on the <b>same</b> Wi-Fi network. A camera phone on another network keeps '
              'switching its camera on and off (the picture flickers). Do not run a second CONTROL phone on the '
              'same network.'),
-        tip('A house Wi-Fi also works, but the hotspot of the CONTROL phone gives the most stable clock sync. '
-            'If another phone opens the hotspot, all messages pass through it and the sync gets less precise.'),
+        tip('The hotspot can be opened on any phone of the pair, the CONTROL or a CAMERA phone (with its Wi-Fi '
+            'switched off); it uses almost no extra battery. A house Wi-Fi also works, but a hotspot of one of the phones gives the most stable '
+            'clock sync. If a third device opens the hotspot, all messages pass through it and the sync gets less '
+            'precise.'),
         pic('start_screen', head='The start screen', width=105 * mm,
             caption='The start screen shows the version and the lenses this phone has. It turns with the phone. In '
                     'landscape, CAMERA is at the right edge: it stays usable when the other phone covers most of '
@@ -378,18 +414,23 @@ def ch_start():
         table(roles, [42, 128]),
         Spacer(1, 3 * mm),
         # V0.109: the question is as wide as the screen in landscape -> picture above the text
-        KeepTogether([img('position_dialog', 120 * mm), Spacer(1, 3 * mm),
+        KeepTogether([img('position_dialog', 120 * mm), Spacer(1, 1 * mm),
+                      P('The second screen: selection of the camera position.', 'small'), Spacer(1, 3 * mm),
                       P('After <b>CONTROL + CAMERA</b> or <b>CAMERA</b> the app asks for the <b>position of this '
                         'camera</b>: <b>LEFT</b> or <b>RIGHT</b>. Seen from behind the phones, the left phone writes '
                         'files ending in <b>-l</b>, the right phone files ending in <b>-r</b>. Stereo software pairs '
                         'the files by these endings.')]),
         P('The two buttons stand side by side like the phones: <b>LEFT</b> on the left, <b>RIGHT</b> on '
-          'the right. In landscape the question is as wide as the screen, so RIGHT is on the right half.'),
+          'the right. In landscape mode, the question spans the width of the screen, so RIGHT is on the right '
+          'half. Therefore, it can also be selected on the right phone when its screen is partly covered by the '
+          'left phone (overlapping phones).'),
         P('If two phones choose the same side, a <b>red note</b> on the CONTROL phone and on those '
           'cameras names them for a few seconds ("Both RIGHT: … the file names will not pair"). It '
           'is only a warning: a third camera may share a side on purpose.'),
         P('Once the roles are chosen, the cameras start by themselves. Wait until the status at the top left '
-          'turns green (<b>SYNC</b>, see chapter 3). This takes about 20–40 s after the start.'),
+          'turns green (<b>SYNC</b>, see chapter 3). The first time a pair is used this takes about 20–40 s. '
+          'Each camera phone remembers how fast its clock runs compared with that CONTROL phone, so later starts '
+          'of the same pair are green within a few seconds, also when the two phones swap roles.'),
     ]
 
 
@@ -401,8 +442,8 @@ def ch_main():
                              '<b>Red SYNC …</b>: a camera phone is missing or not in sync yet. Then each camera '
                              'phone with its side (L / R).'],
         ['2', 'Standby (moon)', 'Switches all cameras off to save battery. Tap the CONTROL screen to wake them.'],
-        ['3', 'Photo chip', 'Aspect ratio, size and format (here 16:9, 16 MP, JPEG; "Night" when dark scenes '
-                            'are averaged). Tap it to open the photo settings.'],
+        ['3', 'Photo chip', 'Aspect ratio, size and format (e.g. 16:9, 12 MP, HDR+). Tap it to open the photo '
+                            'settings.'],
         ['4', 'Lens', 'The lens (1× main, 0.5× ultra-wide, Front). Tap for the next lens (chapter 4).'],
         ['5', 'Exposure', 'Shutter time. Tap for a slider.'],
         ['6', 'ISO', 'Sensitivity. Tap for a slider.'],
@@ -416,27 +457,33 @@ def ch_main():
         ['12', 'Shutter', 'Takes a photo on all phones (<b>PHOTO #N</b> shows the number of the next photo). '
                           'In video mode it starts and stops the recording.'],
         ['13', 'Settings', 'Opens the settings (chapter 7).'],
+        ['14', 'Leveller', 'The line that stays on the real horizon (green within 0.5°), the level and the '
+                           'pitch (↕) of this phone; at the bottom (yellow) the left - right differences '
+                           '(chapter 7.4).'],
     ]
     cam_rows = [
-        ['1', 'Sync status', 'As on the CONTROL phone; <b>aligned</b> means the camera frames are in step.'],
+        ['1', 'Sync status', 'As on the CONTROL phone: <b>aligned</b> means the camera frames are in sync.'],
         ['2', 'Chips', 'Mode, frame rate, exposure, white balance and focus received from the CONTROL phone.'],
         ['3', 'Lens', 'This camera\'s lens. Tap it to choose another lens for this phone only (chapter 4).'],
-        ['4', 'Information', '<b>Battery</b>, <b>Free</b> memory, <b>≈ min video</b> that still fit, '
-                             '<b>Phase</b> (frame timing error), <b>Clock</b> (clock error), <b>RTT</b> (Wi-Fi '
-                             'round trip time).'],
-        ['5', 'Settings', 'Information only; the camera phone is <b>controlled by CONTROL</b>.'],
+        ['4', 'Information', '<b>Battery</b>, <b>Free</b> memory, <b>≈ min video</b> that still fits, '
+                             '<b>Phase</b> (estimated frame timing error without the uncertainty = the measured '
+                             'sync), <b>Clock</b> (estimated clock difference), <b>RTT</b> (Wi-Fi round-trip '
+                             'time).'],
+        ['5', 'Settings', 'The camera phone is <b>controlled by CONTROL</b>. Its own settings hold only the '
+                          'values of this phone (Timestamp offset, Sound offset, Level and Pitch offset), '
+                          'information, and the backup of its calibrations (chapter 7.5).'],
     ]
     return [
         h1('3. The main screen'),
         P('Hold the phones in landscape. Everything is operated from the CONTROL phone; the camera phones show '
           'their own picture and status.'),
-        pic('master_photo', head='3.1 CONTROL phone', width=TEXT_W if CUR['lang'] == 'en' else 150 * mm, caption='CONTROL phone in photo mode.'),
+        pic('master_photo', head='3.1 CONTROL phone', width=TEXT_W if CUR['lang'] == 'en' else 130 * mm, caption='CONTROL phone in photo mode.'),
         legend(master_rows),
         PageBreak(),
         pic('camera_photo', head='3.2 Camera phone', width=140 * mm if CUR['lang'] == 'en' else 110 * mm, caption='Camera phone (follows the CONTROL phone).'),
         legend(cam_rows),
         P('3.3 Sliders', 'h2'),
-        P('Tap the exposure, ISO, white balance or focus chip to get a slider. The new value goes to all phones '
+        P('Tap the exposure (AE), ISO, white balance or focus chip to get a slider. The new value goes to all phones '
           'when you lift the finger. Exposure and ISO change without restarting the cameras, so the sync stays '
           'green. White balance and focus sliders also have an <b>auto</b> button. The Back key closes the '
           'slider without a change.'),
@@ -459,18 +506,20 @@ def ch_main():
 
 
 def ch_lenses():
-    rows = [['Lens', 'Pixel 7a', 'Remarks'],
-            ['Main 1×', 'photo and video', 'Default; the app always starts with the main lens.'],
-            ['Ultra-wide 0.5×', 'video only', 'In photo mode the phone keeps the main sensor: the app notices it, '
-                                               'uses Main and shows a red note. Video works.'],
-            ['Front', 'photo and video', 'Longest exposure 1 s (Astro uses 1 s frames).'],
-            ['Telephoto', '–', 'Offered automatically on phones that have one (Pixel 4: 2×, Pixel 10 Pro: 5×). If '
-                                'the pictures still come from the main sensor, the app raises the zoom in small '
-                                'steps until the telephoto takes over, and remembers it on this phone. Very close '
-                                'or dark subjects: the phone itself may use the main sensor (a yellow note says '
-                                'so).'],
-            ['Left 1× / Right 1×', '–', 'Xreal Beam Pro only: its two main lenses (chips L 1× and R 1×). Left '
-                                         'and Right count as the same lens: no "Different lens" note.']]
+    rows = [['Lens', 'Formats', 'Remarks'],
+            ['Main 1×', 'all', 'Default; the app always starts with the main lens.'],
+            ['Ultra-wide 0.5×', 'all', 'In HDR+, Astro and DNG the ultra-wide uses its own sensor\'s raw image, '
+                                       'and its distortion is corrected like in the camera\'s own JPEG. If a phone '
+                                       'still sends the main sensor\'s pictures in some mode, the app notices it '
+                                       'within a second, uses Main and shows a red note ("… not available … on this '
+                                       'phone - Main used").'],
+            ['Front', 'all', 'Longest exposure 1 s (Astro uses 1 s frames).'],
+            ['Telephoto', 'all', 'Offered automatically on phones that have one (Pixel 4: 2×, Pixel 10 Pro: 5×). '
+                                 'In HDR+, Astro and DNG it uses its own sensor\'s raw image (the real 5× detail '
+                                 'on the Pixel 10 Pro). Very close or dark subjects: the phone itself may use the '
+                                 'main sensor (a yellow note says so; press AE to try the telephoto again).'],
+            ['Left 1× / Right 1×', 'all', 'Xreal Beam Pro only: its two main lenses (chips L 1× and R 1×). Left '
+                                          'and Right count as the same lens: no "Different lens" note.']]
     return [
         h1('4. Lenses'),
         P('The app finds the lenses of each phone by itself and lists them on the start screen. Only lenses that '
@@ -481,120 +530,165 @@ def ch_lenses():
                   'synchronised main + ultra-wide pair of the same scene. The next lens change on the CONTROL '
                   'phone sets all phones to its lens again.',
                   'When a camera\'s lens still differs from the CONTROL phone\'s 3 s after a lens change, a '
-                  '<b>red note</b> shows it for a few seconds on both phones.']),
-        table(rows, [30, 30, 110]),
-        tip('For 3D pictures both phones must use the same lens. Different lenses are useful for non-3D work, '
-            'for example a wide overview and a main-lens detail recorded at the same moment.'),
+                  '<b>red note</b> shows it for a few seconds on both phones.',
+                  'If you never use the selfie lens: SYSTEM → <b>Front lens: hidden</b>. The lens chips then step '
+                  'only through the rear lenses, on all phones.']),
+        table(rows, [30, 18, 122]),
+        tip('For 3D pictures, both phones must use the same lens. The exception is the Xreal Beam Pro, where the '
+            'left and right lenses can be used interchangeably (for example, to get three different stereo '
+            'bases). Different lenses are useful for non-3D work, for example to capture a wide overview and a '
+            'main-lens detail at the same moment.',
+            'On some lenses other than the main one, the preview can appear narrower than the final image. The app '
+            'always uses the full sensor width, but the preview shows the view provided by the Android system.'),
     ]
 
 
 def ch_photo():
     fmt = [['Format', 'What you get'],
-           ['JPEG', 'The camera\'s own JPEG photo from each phone (chapter 5.3).'],
-           ['RAW', 'A DNG (raw) file from each phone, for your own processing.'],
-           ['RAW+JPEG', 'Both.'],
-           ['HDR', 'A burst: one normal frame plus up to 1, 2 or 3 longer frames for the dark parts, merged in '
-                   'the phone into one JPEG and one 16-bit DNG. Dark scenes get extra averaged frames (Night).'],
-           ['Astro', 'A series of long exposures on a tripod (chapter 5.5).']]
+           ['JPEG', 'One photo from each phone, processed by the camera itself (chapter 5.3). With <b>Save DNG</b> '
+                    'also the camera\'s raw DNG of the same frame.'],
+           ['HDR+', '3 to 15 frames of the same exposure, taken around the moment of the press and merged in the '
+                    'phone into one JPEG: less noise, more detail in the bright and dark parts (chapter 5.4). With '
+                    '<b>Save DNG</b> also the merged compressed 16-bit DNG (about 10–15 MB) for editing later.'],
+           ['Astro', 'A series of long exposures on a tripod (chapter 5.5). With <b>Save DNG</b> also the merged '
+                     'compressed 16-bit DNG.']]
     return [
         h1('5. Taking photos'),
         P('5.1 Basic steps', 'h2'),
         *steps(['Mount the phones on the stereo bar and switch to <b>PHOTO</b>.',
                 'Wait for the green <b>SYNC</b>.',
                 'Tap <b>AE</b> to measure the light (or set exposure and ISO with the sliders).',
-                'Tap the image to focus, or set the focus with the focus chip. With a CONTROL only phone, tap '
-                'the image on a camera phone: all phones then use that distance.',
-                'Press the shutter (or a Bluetooth remote, chapter 7.5). All phones take the photo at the same '
+                'Tap the image to focus (recommended before every photo), or set the focus using the focus chip. Note that the displayed distance '
+                'does not always correspond to the actual distance, even when the image is in focus. With a '
+                'CONTROL only phone, tap the image on a camera phone: all phones then use that distance.',
+                'Press the shutter (or a Bluetooth remote, chapter 7.4). All phones take the photo at the same '
                 'moment.']),
+        P('If the phones are not in sync at the moment of the press (e.g. right after a mode change), the CONTROL '
+          'phone shows <b>waiting for sync …</b> and takes the photo as soon as all phones are in sync again '
+          '(<b>in sync after 1.2 s</b>). If that does not happen within 8 s, no photo is taken (<b>Not in sync - '
+          'photo not taken</b>): the app never saves a pair that is not synchronised.'),
+        P('The next photo can be taken when every phone has saved the previous one (JPEG about 2 s, HDR+ several '
+          'seconds). A press before that shows <b>Still saving the previous photo - wait a moment</b> and takes no '
+          'photo, so that the left and right files always come in pairs. The DNG is saved after the JPEG, so the '
+          'JPEG can be seen first.'),
         P('Below the sync status the CONTROL phone shows the result of the last photo, e.g. <b>photo #12: -3 µs'
           '</b> (how far apart the frames of the phones were). The thumbnail under the shutter shows the last photo '
           'or video; tap it to view your photos and videos (chapter 3.5).'),
+        P('<b>Self-timer</b> (Settings → PHOTO, <b>Self-timer s</b>, 0 = off): the shutter starts a countdown '
+          'shown on all phones, with beeps at 3, 2, 1; then the photo is taken. Press the shutter again to '
+          'cancel. Useful on a tripod, so that touching the phone does not shake the photo.'),
         P('5.2 Formats', 'h2'),
-        P('Choose the format in <b>Settings → PHOTO → Format</b> (or tap the photo chip).'),
+        P('Choose the format in <b>Settings → PHOTO → Format</b> (or tap the photo chip). A JPEG is always saved; '
+          '<b>Save DNG</b> (default off) adds a DNG for your own processing.'),
         table(fmt, [30, 140]),
-        P('5.3 JPEG and RAW: shutter time and Night', 'h2'),
-        P('JPEG, RAW and RAW+JPEG are single photos, processed by the camera itself (natural skin and '
-          'detail). Three settings in <b>Settings → PHOTO</b> (shown only for these formats) decide how '
-          'they are exposed:'),
-        *bullets(['<b>Slowest shutter</b> (default <b>1/31 s</b>) and <b>Max ISO</b> (default <b>800</b>): the '
-                  'limits of AE. For people who talk or move, 1/60 s or 1/125 s keeps them sharp.',
-                  'When the light is short at these limits, AE says so in a yellow note (e.g. <b>Not enough '
-                  'light: -1.3 EV at 1/31 s ISO 800</b>) and the exposure chip shows <b>-1.3 EV</b>. Brighten '
-                  'the picture with the brightness slider that opens after AE, or with the ISO slider: both may '
-                  'go beyond the limits, up to ISO 3200 (the next AE returns to the limits). Or raise Max ISO / Slowest shutter and press AE again.',
-                  '<b>Night</b> (default <b>off</b>): when <b>on</b> and the light is short, the app takes '
-                  'several frames right around the moment of the press and averages them; the photo chip shows '
-                  '<b>· Night</b> and the photo takes a few seconds. Moving parts (a talking mouth, hands) are '
-                  'taken from one frame only, so they stay sharp. Night photos have their own gentle look: the '
-                  'Local contrast and Sharpening settings do not apply to them.']),
-        tip('In dim light, Night gives less noise and more detail than a single JPEG, also for people. For fast '
-            'movement use JPEG with a shorter Slowest shutter.'),
-        P('5.4 HDR and Night', 'h2'),
-        P('HDR takes a short burst. The phones need to stay still for about a second, and moving objects may '
-          'look blurred or be taken from one frame only. The merging takes a few seconds after the burst; the '
-          'next photo can be taken when the shutter is ready again.'),
-        P('<b>Extra frames (up to)</b> limits how much brighter the longest frame may be: 1 = mild (3 EV), '
-          '3 = full range (9 EV). The HDR &amp; ASTRO tab sets the maximum ISO, the slowest shutter time, '
-          '<b>Movement</b> (sharp or natural blur) and <b>Brightness</b> of the result (night look, natural, '
-          'bright).'),
-        tip('In very dark scenes, more frames are averaged (up to 15). Hold the phones as still as possible '
-            'or use a tripod.'),
+        P('5.3 JPEG: exposure limits', 'h2'),
+        P('A JPEG is a single frame, processed by the camera itself (natural skin and detail). Two settings in '
+          '<b>Settings → PHOTO</b> (shown only for JPEG) are the limits of AE: it first makes the shutter longer '
+          '(at ISO 50) up to the <b>Slowest shutter</b> (default <b>1/31 s</b>), then raises the ISO up to the '
+          '<b>Max ISO</b> (default <b>400</b>).'),
+        *bullets(['For people who talk or move, 1/60 s or 1/125 s keeps them sharper.',
+                  'Slower than 1/31 s (1/15 s to 1/4 s): all phones switch to longer frames. Use a tripod, or keep the phone steady if it '
+                  'has optical stabilisation; the '
+                  'phones need a few seconds to synchronise again, and the CONTROL phone shows <b>Hold still</b> '
+                  'with the exposure time when you press the shutter.',
+                  'When the light is too low at these limits, the photo gets darker: AE shows a yellow note (e.g. '
+                  '<b>Not enough light −1.3 EV: use HDR+</b>) and the exposure chip shows <b>-1.3 EV</b>. Use HDR+, '
+                  'or brighten the picture with the brightness slider that opens after AE, or with the ISO slider: '
+                  'both may go beyond the limits, up to ISO 3200 (the next AE returns to the limits).']),
+        P('5.4 HDR+', 'h2'),
+        P('HDR+ takes several frames of the <b>same</b> exposure from the moment around the press and merges them: '
+          'the noise is averaged away, and the bright parts keep their detail because every frame is exposed for '
+          'them. The darker the scene, the more frames are used (3 to <b>Max frames</b>, default and at most 15). '
+          'Hold the phones still for about a second (or longer in low-light scenes). Moving parts (a talking mouth, hands, people walking) are '
+          'taken from one frame only, so they stay sharp. The merging takes a few seconds; both phones develop '
+          'their photo at the same time, on the graphics chip.'),
+        P('<b>Exposure program</b> (Settings → PHOTO, shown only for HDR+): AE, when light fades, first makes the shutter '
+          'longer (at '
+          'ISO 50) up to the <b>Indoor shutter</b> (default <b>1/31 s</b>), then raises the ISO up to the '
+          '<b>Indoor ISO</b> (default <b>400</b>). In less light the shutter and the ISO rise together up to the '
+          '<b>Night shutter</b> (default <b>1/4 s</b>) and the <b>Night ISO</b> (default <b>800</b>). Night shutter '
+          '1/31 s = never slower than 1/31 s.'),
+        P('<b>Long frames</b>: when the shadows need more light, a few longer frames are added to the normal ones. '
+          'On a tripod they can be up to 1 s long; handheld, the app measures the shake with the gyroscope and '
+          'selects frames that remain sharp (on phones with lens stabilisation, see <b>OIS factor</b>, chapter 7.4), '
+          'at most using the Night shutter. The live picture is then slower for a moment, and the phones need a few '
+          'seconds to synchronise again. Long frames need the <b>Long-frame test</b> on every phone, once '
+          '(chapter 7.4); without it, HDR+ uses only normal frames.'),
+        P('At night the live picture is shown brighter than the camera frames (up to 64×, only on the screen) so '
+          'that you can frame and focus. The photos are not changed by this.'),
+        tip('In very dark scenes use a tripod or lean the phones against something steady. For fast movement use '
+            'JPEG with a shorter Slowest shutter.'),
         pic('master_astro', head='5.5 Astro (tripod)',
             caption='Astro selected: the photo chip shows Astro (1), the exposure chip the planned frames (2), '
                     'the shutter ASTRO #N in yellow (3).'),
         *steps(['Put the phones on a <b>tripod</b>. They must not move during the whole series.',
-                'Select <b>Format → Astro</b> and tap <b>AE</b>. The chips show the planned exposures.',
-                'Press the shutter (<b>ASTRO #N</b>). The series starts on all phones at the same moment about '
-                '4–5 s later, so that touching the phone does not shake the first frame.',
-                'Do not touch the phones until the series has ended (1 or 2 minutes, see HDR &amp; ASTRO settings). '
-                'During the series the shutter shows <b>STOP ASTRO</b>: press it to cancel.',
+                'Select <b>Format → Astro</b>. The live picture is bright enough to frame and focus (<b>Astro '
+                'preview</b>). Tap the image to focus, then tap <b>AE</b>. The chips show the planned exposures.',
+                'Press the shutter (<b>ASTRO #N</b>). The series starts on all phones at the same moment, a few '
+                'seconds later, so that touching the phone does not shake the first frame. The phones start '
+                'within about 1 ms of each other.',
+                'Do not touch the phones until the series has ended (<b>Duration</b> 1 or 2 minutes). During the '
+                'series, the shutter shows <b>STOP ASTRO</b>: press it to cancel. It also shows the number of '
+                'remaining seconds at the top.',
                 'The phones merge the frames (some seconds) and save the photo.']),
-        P('The final picture is made from the longest frames, like a real long exposure: lamps are white, and '
-          'moving lights (cars, planes) leave trails. A series has at most 16 frames.'),
-        warn('Astro is never remembered: when the app is started again, the format returns to HDR. This prevents '
+        P('The final picture is made from the longest frames, like a real long exposure: moving lights (cars, '
+          'planes) leave trails. Shorter <b>light frames</b> keep the lamps from burning out; <b>Light frame '
+          'steps</b> sets how many there are (1.5 EV: more frames, smoother glows). <b>Light colour</b> decides '
+          'how overexposed lights and car trails look: <b>White</b> = white cores, <b>Soft</b> (default) and '
+          '<b>Full</b> = the colour of their glow. <b>Astro WB</b> sets the colour of the night sky, '
+          '<b>Brightness</b> natural or bright. Astro sharpening is adaptive: no dark rings around stars and '
+          'lights. A series has at most 16 frames.'),
+        warn('Astro is never remembered: when the app is started again, the format returns to HDR+. This prevents '
              'starting a long series by mistake.'),
         P('5.6 Time-lapse', 'h2'),
-        P('Settings → PHOTO → <b>Time-lapse</b>: <b>On</b>, the <b>interval</b> in seconds and the number of '
+        P('Settings → PHOTO → <b>Time-lapse</b>: <b>On</b>, choose the <b>interval</b> in seconds and the number of '
           '<b>frames</b> (0 = until stopped). The shutter then shows <b>TIME-LAPSE</b> (blue); press it to start, '
-          'during the series it shows <b>STOP n/N</b>.'),
+          'during the series it shows <b>STOP n/N</b>. With the self-timer, the countdown comes only before the '
+          'first shot.'),
         *bullets(['Every shot is a normal synchronised photo in the chosen format (not Astro).',
                   'Focus and white balance are locked at the start on all phones.',
-                  '<b>Time-lapse AE: locked at start</b> for constant light; <b>each shot (smoothed)</b> measures '
-                  'about 3 s before every photo and changes the exposure by at most 1/3 EV per shot (e.g. a '
-                  'sunrise without flicker).',
+                  '<b>Time-lapse AE</b>: <b>locked at start</b> keeps the shutter and the ISO of the start for the '
+                  'whole series. <b>each shot (smoothed)</b> measures about 3 s before every photo and changes the '
+                  'exposure by at most 1/3 EV per shot (e.g. a sunrise without flicker). <b>keep shutter</b> works '
+                  'like each shot, but the shutter of the start stays (the same motion blur in every frame) and '
+                  'only the ISO follows the light; only at the ISO limits does the shutter change.',
                   'Each series goes into its own folder <b>Timelapse_NNNN</b> (NNNN = number of its first photo) on '
                   'every phone. No standby during a series.']),
-        tip('Choose an interval longer than one shot takes: JPEG about 2 s, HDR and Night bursts 8 s or more. '
-            'Otherwise shots are delayed.'),
+        tip('Choose an interval longer than one shot takes: JPEG about 3 s or more, JPEG + DNG 4 s or more, HDR+ 10 s or '
+            'more. If '
+            'the interval is shorter, each shot waits until all phones have saved the previous one (a message '
+            'says so once per series): no shot is lost and the series stays on its interval grid, it just takes '
+            'longer.'),
         P('5.7 MONO', 'h2'),
         P('Choose <b>MONO camera</b> on the start screen to use all photo and video modes on one phone. The status '
           'shows <b>● MONO</b>; files are saved in the <b>Mono</b> folder.'),
         P('5.8 Exposure (AE) and the brightness panel', 'h2'),
         P('The AE chip measures the scene once and gives all phones the same exposure. It does not keep changing '
-          'it, so both pictures of a pair always match. Measure again when the light changes.'),
+          'it, so both pictures of a pair always match. Measure again before taking an image, and always when '
+          'the light changes.'),
         pic('ae_panel', width=120 * mm,
             caption='Brightness panel: after pressing AE, or with a long press on AE (photo and video).'),
-        *bullets(['<b>Reference brightness</b>: moves the measured exposure from -3 to +3 EV (above the frame time, '
-                  'ISO is raised instead).',
+        *bullets(['<b>Reference brightness</b>: moves the measured exposure from -3 to +3 EV (above the maximum '
+                  'shutter interval, ISO is raised instead).',
                   '<b>Shutter</b> / <b>Clipped %</b>: chooses what the slider changes. <b>Clipped %</b> sets '
                   'how much of the picture may be overexposed (0 to 10 %) and measures again. Small values protect '
                   'bright parts (a lamp in the picture makes the rest darker); larger values give a brighter '
                   'picture where small lights may burn out.',
-                  'The panel appears only when you press AE, not after the automatic measurement at the start or '
+                  'The Reference brightness panel appears only when you press AE, not after the automatic measurement at the start or '
                   'after standby.'])]
 
 
 def ch_video():
     return [
         h1('6. Video'),
-        pic('master_video', caption='CONTROL phone in video mode.'),
+        pic('master_video', width=TEXT_W if CUR['lang'] == 'en' else 135 * mm, caption='CONTROL phone in video mode.'),
         legend([['1', 'VIDEO / PHOTO', 'Video mode selected.'],
                 ['2', 'Video chip', 'Resolution, frame rate (29.8 → 30 fps: see below) and bit rate. Tap '
                                     'it to open the video settings.'],
                 ['3', 'REC', 'Starts the recording on all phones; press again to stop. The top bar shows '
                              '<b>● REC</b> and the recording time.']]),
-        P('The phones record at 29.8 frames per second: slightly below 30, so that the app can keep the frames '
-          'of all phones in step. With <b>Conform to 30 fps</b> (default on) the file is marked as 30 fps; it '
+        P('<b>The phones record at 29.8 frames per second: slightly below 30, so that the app can keep the '
+          'frames of all phones in sync.</b> With <b>Conform to 30 fps</b> (default on) the file is marked as 30 fps; it '
           'plays 0.7 % faster, which is not noticeable. Both files have exactly the same frames, so they can be '
           'put side by side without searching for the start.'),
         P('<b>Bitrate mode</b> (VIDEO settings): <b>VBR</b> is an average target - the encoder uses less in easy '
@@ -604,10 +698,13 @@ def ch_video():
           'A note after the recording says where (e.g. <b>1 frame missing at 0:16.8</b>); the frame list in the '
           'Info folder has the details. With <b>Fill lost frames</b> on, the previous frame is repeated instead, so '
           'both eyes always have the same number of frames (a frame that arrives late is then replaced by the '
-          'copy). A smaller <b>Preview</b> (VIDEO settings) lowers the load on the camera and makes lost frames '
-          'rarer.'),
-        P('Sound is recorded on every phone. The <b>Sound offset</b> (auto) corrects the delay of each phone\'s '
-          'audio.'),
+          'copy). Using a smaller <b>Preview</b> resolution (VIDEO settings) reduces the load on the camera and '
+          'makes dropped frames less frequent.'),
+        P('Sound is recorded on every phone. The <b>Sound offset</b> corrects the delay of the phone\'s audio. It '
+          'belongs to each phone: on the CONTROL phone in the VIDEO tab, on a camera phone in its own settings '
+          '(gear). Empty = <b>auto</b>, the value estimated for this phone model (the field shows it, e.g. auto '
+          '(-85)). A typed value is kept on that phone only, also after a restart; a message reminds you to set '
+          'the same value on the other phones of the same model.'),
         tip('4K at 80 Mbit/s uses about 600 MB per minute. The camera phone shows how many minutes still fit '
             '(≈ min video).'),
     ]
@@ -615,58 +712,92 @@ def ch_video():
 
 def ch_settings():
     out = [h1('7. Settings'),
-           P('Tap the gear on the CONTROL phone. The settings have five tabs. All values go to every phone; you '
-             'never need to change anything on the camera phones. A tap beside the panel or the X at the top '
-             'right closes it.')]
-    out += [pic('set_photo', head='7.1 PHOTO', width=125 * mm),
+           P('Tap the gear on the CONTROL phone. The settings have four tabs. All values go to every phone; you '
+             'never need to change anything on the camera phones, except the few values marked <b>this phone '
+             'only</b>. A tap beside the panel or the X at the top right closes it. When you edit a number, the '
+             'panel moves the field just above the keyboard. Each setting has a short explanation under it in the '
+             'app; rows that belong to one format are shown only when that format is selected.')]
+    out += [pic('set_photo', head='7.1 PHOTO', width=110 * mm),
             table([['Setting', 'Choices (default)', 'Meaning'],
-                   ['Lens', '<b>Main 1×</b>, Ultra-wide 0.5×, Front', 'Chapter 4.'],
-                   ['Aspect', '<b>4:3</b>, 3:2, 16:9, 1:1', 'Shape of the photo (a crop of the 4:3 sensor).'],
-                   ['Format', '<b>JPEG</b>, RAW, RAW+JPEG, HDR, Astro', 'Chapter 5.2.'],
-                   ['Extra frames (up to)', '1, 2, <b>3</b>', 'HDR only: number of longer frames.'],
-                   ['Slowest shutter', '<b>1/31 s</b>, 1/60 s, 1/125 s', 'JPEG / RAW only: AE limit '
-                                                                         '(chapter 5.3).'],
-                   ['Max ISO', '<b>800</b>', 'JPEG / RAW only: AE limit; the sliders go up to 3200.'],
-                   ['Night', '<b>off</b>, on', 'JPEG / RAW only: averaging when the light is short.'],
+                   ['Lens', '<b>Main 1×</b>, Ultra-wide 0.5×, Telephoto, Front', 'Chapter 4.'],
+                   ['Aspect', '4:3, 3:2, <b>16:9</b>, 1:1', 'Shape of the photo (a crop of the 4:3 sensor).'],
+                   ['Format', '<b>JPEG</b>, HDR+, Astro', 'Chapter 5.2.'],
+                   ['Self-timer s', '<b>0</b> (off)', 'Countdown before the photo (chapter 5.1). The same value '
+                                                       'as in VIDEO.'],
+                   ['Save DNG', '<b>off</b>, on', 'Also a DNG: JPEG + the camera\'s raw frame; HDR+ / Astro + '
+                                                  'the merged compressed 16-bit DNG (about 10–15 MB).']],
+                  [34, 52, 84])]
+    out += [pic('set_photo_jpeg', head='JPEG', width=110 * mm,
+                caption='JPEG selected: Slowest shutter and Max ISO, then the rows for all formats.'),
+            table([['Setting', 'Choices (default)', 'Meaning'],
+                   ['Slowest shutter', '1/125, 1/60, <b>1/31</b>, 1/15, 1/8, 1/4 s', 'AE limit (chapter 5.3). '
+                                                                                   'Slower than 1/31 s: use a tripod or very steady hands on phones with OIS.'],
+                   ['Max ISO', '<b>400</b>', 'AE limit; the sliders go up to 3200.']],
+                  [34, 52, 84])]
+    out += [PageBreak(), pic('set_photo_hdr', head='HDR+', width=110 * mm),
+            table([['Setting', 'Choices (default)', 'Meaning'],
+                   ['Indoor shutter', '1/125, 1/60, <b>1/31 s</b>', 'Chapter 5.4: the shutter rises first up to '
+                                                                    'this time …'],
+                   ['Indoor ISO', '<b>400</b>', '… then the ISO up to this value.'],
+                   ['Night shutter', '1/31, 1/15, 1/8, <b>1/4</b>, 1/3 s', 'In less light shutter and ISO rise '
+                                                                          'together up to these limits. 1/31 s = '
+                                                                          'never slower.'],
+                   ['Night ISO', '<b>800</b>', ''],
+                   ['Max frames', '<b>15</b> (3 … 15)', 'Most frames merged into one photo (at most 3 s of '
+                                                        'light).']],
+                  [34, 52, 84])]
+    out += [pic('set_photo_astro', head='Astro', width=110 * mm),
+            table([['Setting', 'Choices (default)', 'Meaning'],
+                   ['Duration', '<b>1 min</b>, 2 min', 'Length of the astro series.'],
+                   ['Light frame steps', '4 EV, <b>3 EV</b>, 1.5 EV', 'Steps between the short and the 16 s '
+                                                                     'frames, for lamps (chapter 5.5).'],
+                   ['Astro WB', '<b>neutral sky</b>, warm, daylight, auto (shared)', 'Colour of the night sky.'],
+                   ['Light colour', 'White, <b>Soft</b>, Full', 'Overexposed lights and car trails: white cores '
+                                                               'or the colour of their glow.'],
+                   ['Brightness', '<b>natural</b>, bright', 'How bright the astro photo looks.']],
+                  [34, 52, 84])]
+    out += [P('All formats', 'h2'),
+            table([['Setting', 'Choices (default)', 'Meaning'],
                    ['JPEG quality', '90, <b>95</b>, 100', '100 gives about 2× larger files.'],
-                   ['Sharpening', 'Off, Low, <b>Normal</b>, Strong', 'Never used in Astro. Off also switches '
-                                                                    'off the camera\'s own sharpening.'],
-                   ['Local contrast', 'Off, Low, <b>Normal</b>, Strong', 'Crisper text and texture; HDR only.'],
-                   ['AE: max clipped %', '<b>0.1</b>', 'How much of the picture the AE lets burn out.'],
-                   ['Time-lapse', '<b>Off</b>, On; interval <b>10</b> s; frames <b>100</b>',
-                    'Chapter 5.6.'],
-                   ['Time-lapse AE', '<b>locked at start</b>, each shot (smoothed)', 'Chapter 5.6.']],
+                   ['Sharpening', 'Off, Low, <b>Normal</b>, Strong', 'Lens sharpening without white halos. Astro: '
+                                                                    'adaptive, no dark rings around stars and '
+                                                                    'lights. Off also switches off the camera\'s '
+                                                                    'own sharpening.'],
+                   ['Local contrast', 'Off, Low, <b>Normal</b>, Strong', 'Crisper text and texture, without halos. '
+                                                                        'HDR+ only, never in Astro.'],
+                   ['AE: max clipped %', '<b>0.1</b>', '0.1 = almost nothing clips (a bare bulb makes the rest '
+                                                       'darker), 1 = small lights may clip.']],
                   [34, 52, 84])]
-    out += [PageBreak(), pic('set_photo2', head='Time-lapse section (PHOTO tab, scrolled down)', width=125 * mm)]
-    out += [PageBreak(), pic('set_hdr2', head='7.2 HDR &amp; ASTRO', width=125 * mm),
+    out += [pic('set_photo2', head='Time-lapse', width=110 * mm),
             table([['Setting', 'Choices (default)', 'Meaning'],
-                   ['Max ISO', '<b>800</b>', 'No frame uses a higher ISO (less noise, longer frames).'],
-                   ['Slowest shutter', '<b>longest</b>, 1/60 s, 1/125 s', 'Longest exposure for HDR frames; '
-                                                                         'shorter = less motion blur.'],
-                   ['Movement', '<b>sharp</b>, natural blur', 'Natural blur uses ~1/31 s frames, like a video '
-                                                              'frame.'],
-                   ['Brightness', 'night look, <b>natural</b>, bright', 'How bright night photos look.'],
-                   ['Duration (Astro)', '<b>1 min</b>, 2 min', 'Length of the astro series.'],
-                   ['Light frame steps', '4 EV, <b>3 EV</b>, 1.5 EV', 'Steps between the short and the long '
-                                                                     'astro frames.'],
-                   ['Astro WB', '<b>neutral sky</b>, warm, daylight, auto (shared)', 'Colour of the night '
-                                                                                    'sky.']],
+                   ['Time-lapse', '<b>Off</b>, On', 'On: the shutter starts and stops a time-lapse series '
+                                                   '(chapter 5.6).'],
+                   ['Interval s', '<b>5</b>', 'Time between two shots, in seconds.'],
+                   ['frames', '<b>300</b> (0 = until stopped)', 'Number of shots in the series.'],
+                   ['Time-lapse AE', '<b>locked at start</b>, each shot (smoothed), keep shutter',
+                    'Chapter 5.6.']],
                   [34, 52, 84])]
-    out += [PageBreak(), pic('set_video', head='7.3 VIDEO', width=125 * mm),
+    out += [PageBreak(), pic('set_video_top', head='7.2 VIDEO', width=110 * mm),
+            pic('set_video', width=110 * mm,
+                caption='Further down in VIDEO: Fill lost frames, Preview, Codec, Conform to 30 fps and Sound '
+                        'offset ms.'),
             table([['Setting', 'Choices (default)', 'Meaning'],
                    ['Resolution', '1080p, <b>4K</b>', ''],
                    ['fps', '<b>29.8</b>', 'Frame rate (4K and photo mode: at most 29.9).'],
+                   ['Self-timer s', '<b>0</b> (off)', 'Countdown before the recording starts; stopping is '
+                                                       'immediate. The same value as in PHOTO.'],
                    ['video Mbit/s', '<b>0 = auto</b> (max: what the phone allows)',
                     'Auto: 80 Mbit/s for 4K, 20 for 1080p.'],
                    ['Bitrate mode', '<b>VBR</b>, CBR', 'Chapter 6.'],
-                   ['Codec', '<b>H.264</b>, HEVC', 'HEVC: smaller files at the same quality.'],
-                   ['Conform to 30 fps', '<b>on</b>, off', 'Off keeps the real timing (29.8 fps).'],
                    ['Fill lost frames', '<b>off</b>, on', 'Chapter 6.'],
                    ['Preview', '<b>1920</b>, 1280, 960, 720', 'Width of the live picture (the video is not '
                                                                 'changed). Smaller = less load on the camera.'],
-                   ['Sound offset ms', '<b>auto</b>', 'Audio delay correction.']],
+                   ['Codec', '<b>H.264</b>, HEVC', 'HEVC: smaller files at the same quality.'],
+                   ['Conform to 30 fps', '<b>on</b>, off (real timing)', 'Off keeps the real timing (29.8 fps).'],
+                   ['Sound offset ms', '<b>auto</b> (empty)', 'This phone only: audio delay correction '
+                                                              '(chapter 6).']],
                   [34, 52, 84])]
-    out += [pic('set_look', head='7.4 WB · TONE · FOCUS', width=125 * mm),
+    out += [pic('set_look', head='7.3 WB · TONE · FOCUS', width=125 * mm),
             table([['Setting', 'Choices (default)', 'Meaning'],
                    ['White balance', '<b>auto shared</b>, auto, K, daylight, cloudy, shade, incandescent, '
                                      'fluorescent, copy',
@@ -680,26 +811,57 @@ def ch_settings():
                                                               'highlight detail.'],
                    ['Focus', '<b>auto</b>, manual', 'Manual: the distance in metres (Manual focus m).']],
                   [30, 52, 88])]
-    out += [PageBreak(), pic('set_system', head='7.5 SYSTEM', width=125 * mm),
-            pic('set_system_sync', width=110 * mm,
-                caption='Further down in SYSTEM: Sync (Frame alignment, Sync controller, Timestamp offset) and '
-                        'Shutter.'),
+    out += [PageBreak(), pic('set_system', head='7.4 SYSTEM', width=110 * mm),
+            pic('set_system2', width=110 * mm),
             table([['Setting', 'Choices (default)', 'Meaning'],
                    ['Standby after s', '<b>120</b> (min 10)', 'Time without use before the cameras switch off.'],
                    ['Photo JPEG', '<b>camera</b>, app (from YUV)', 'app: for phones whose camera JPEG disturbs '
                                                                     'the frame timing (Pixel 4). Phones where every '
                                                                     'camera JPEG does so (Beam Pro) use app JPEG '
                                                                     'by themselves.'],
-                   ['Burst single DNGs', '<b>off</b>, save', 'Also saves every frame of an HDR / Astro burst '
-                                                             '(about 300 MB per photo).'],
-                   ['GPU merge', 'Off, <b>On</b>, Check', 'Merging on the graphics chip (several times '
-                                                          'faster). Check: for testing only.'],
+                   ['Burst single DNGs', '<b>off</b>, save (~300 MB)', 'Also saves every frame of an HDR+ / Astro '
+                                                                      'burst (for tests; about 300 MB per photo).'],
+                   ['DNG compression', 'off, <b>lossless</b>', 'Identical raw data in about 40 % of the size '
+                                                               '(single frames about 17 %). Chapter 9.'],
+                   ['GPU merge', 'Off, <b>On</b>, Check', 'Merging and developing HDR+ / Astro photos on the '
+                                                          'graphics chip (much faster). Check: both, for tests '
+                                                          'only (slower).'],
                    ['Anti-flicker', '<b>Off</b>, 50 Hz, 60 Hz', 'Against stripes under mains lamps: exposures of '
                                                                '10 ms (60 Hz: 8.3 ms) or longer become whole steps '
                                                                '(10, 20, 30 ms), the ISO keeps the brightness. Choose '
                                                                'the mains frequency of your country.'],
-                   ['Frame alignment', '<b>On</b>, Off (tests only)', 'Keeps the video frames of all phones in '
-                                                                     'step. Keep it <b>On</b>.'],
+                   ['Same brightness on all phones', '<b>on</b>, off', 'HDR+: the CONTROL phone\'s rendering (white '
+                                                                       'balance, brightness, shadows, black point) '
+                                                                       'is used by all phones, so the same objects '
+                                                                       'get the same brightness in both images. '
+                                                                       'Off: every phone develops its own image '
+                                                                       '(e.g. different phone models).'],
+                   ['JPEG AE learning (experimental)', '<b>off</b>, on', 'For phones whose JPEGs come out darker '
+                                                                         'or brighter than the preview showed (e.g. '
+                                                                         'Pixel 8 Pro main lens): every phone learns '
+                                                                         'a correction per lens.'],
+                   ['OIS factor (HDR+ handheld)', '<b>30</b>', 'How much the lens stabilisation reduces hand '
+                                                               'shake. Higher = longer handheld long frames, more '
+                                                               'light, more risk of blur (chapter 5.4).']],
+                  [34, 52, 84])]
+    out += [PageBreak(), pic('set_system_long', head='Long-frame test (HDR+)', width=110 * mm),
+            P('HDR+ long frames (chapter 5.4) need this test on every phone: once per phone, and again after a '
+              'system update. Each phone measures when its long frames start and how long they last, then checks '
+              'the values with real long frames; only checked values are kept. The phones then time their long '
+              'frames so that they land together.'),
+            *steps(['Switch to <b>PHOTO</b> and choose <b>Format → HDR+</b>. Any light is fine.',
+                    'Put the phones down so that they do not move (a tripod or a table).',
+                    'On the CONTROL phone: Settings → SYSTEM → <b>Run the test</b>. It runs on all phones and '
+                    'takes about 25 s; the live picture stops several times for up to 3 s.',
+                    'The result is shown in large letters: <b>PASSED</b> or <b>FAILED</b> (per phone in the '
+                    'message).']),
+            P('A failed test clears the values of that phone: HDR+ then uses no long frames until the test is run '
+              'again. <b>Reset</b> = no long frames on this phone. The measured values cannot be typed; they are '
+              'in the info files (Info/longtest_*.csv).')]
+    out += [PageBreak(), pic('set_system_sync', head='Sync and Leveller', width=110 * mm),
+            table([['Setting', 'Choices (default)', 'Meaning'],
+                   ['Frame alignment', '<b>On</b>, Off (tests only)', 'Keeps the frames of all phones in step. '
+                                                                     'Keep it <b>On</b>.'],
                    ['Sync controller', '<b>P + rate</b>, Classic (V0.107)', 'P + rate: steady frame alignment, '
                                                                           'also between different phone models. '
                                                                           'Classic: the controller of V0.107, kept '
@@ -710,18 +872,85 @@ def ch_settings():
                                                                   'models (e.g. Beam Pro with a Pixel), measured '
                                                                   'with a fast LED or a rotating display. A camera '
                                                                   'phone has it in its own settings (gear).'],
-                   ['Hardware keys as shutter', '<b>Off</b>, On', 'CONTROL phone: the volume keys, camera key, '
-                                                                'headset / media button, Enter and Space release '
-                                                                'the shutter - for Bluetooth selfie remotes, '
-                                                                'keyboards and foot pedals. The volume keys do not '
-                                                                'change the volume while On. Works while '
-                                                                'SyncCamPhone is on screen.'],
+                   ['Leveller', '<b>On</b>, Off', 'The horizon line and the tilt on every phone (below).'],
+                   ['Moving line', '<b>On</b>, Off', 'The line that stays on the real horizon.'],
+                   ['Dashed line', '<b>On</b>, Off', 'A fixed line across the middle of the picture.'],
+                   ['Level offset ° / Pitch offset °', '<b>0</b>', 'This phone only: the leveller\'s correction '
+                                                                  '(below). A camera phone has them in its own '
+                                                                  'settings (gear).']],
+                  [34, 52, 84]),
+            PageBreak(),
+            pic('set_system_level', head='Leveller', width=110 * mm),
+            P('The leveller draws a line on every phone\'s live picture that stays on the real horizon; it is '
+              '<b>green</b> when the phone is level within 0.5°. Beside it the phone shows its <b>level</b> (tilt '
+              'to the side) and its <b>pitch</b> (↕, tilt up or down) in degrees. The CONTROL phone also shows the '
+              'left - right differences at the bottom (yellow above 0.5°), so you can align both phones on the '
+              'bar. The leveller uses the phone\'s accelerometer: after touching the phone, keep it still for a '
+              'moment before reading the values.'),
+            P('Every phone\'s sensor is mounted slightly differently, so each phone has its own <b>Level offset</b> '
+              'and <b>Pitch offset</b>, which are subtracted from what its sensor reads. They are set on each phone '
+              'separately:'),
+            *bullets(['<b>Type them</b>: hold the phone really level (e.g. aimed at a sea horizon, with the dashed line aligned with the horizon) and type the '
+                      'values the leveller shows. From then on it shows 0 in that position. A spirit level on the '
+                      'phone\'s edge gives only the level offset, not the pitch.',
+                      '<b>Calibrate from sensor…</b>: shows a fixed dashed line on the live picture. Hold the phone '
+                      'upright, as when taking photos (not lying flat), turn it until a real horizon (best: the '
+                      'sea) lies on the dashed line, touch <b>CAPTURE</b>, then choose level, pitch or both. The '
+                      'value at the moment of the touch is used; the other offset keeps its value.']),
+            tip('Do not calibrate the phones lying flat on a table: the offsets of a phone lying flat are not the '
+                'same as when it stands upright on the stereo bar.')]
+    out += [PageBreak(), pic('set_system3', head='Other SYSTEM settings', width=110 * mm),
+            pic('set_system_led', width=110 * mm),
+            table([['Setting', 'Choices (default)', 'Meaning'],
+                   ['Front lens', '<b>offered</b>, hidden', 'Hidden: the lens chips skip the selfie lens, so the '
+                                                         'rear lenses are chosen faster (chapter 4).'],
+                   ['Hardware keys as shutter', '<b>Off</b>, On', 'On the CONTROL phone, a Bluetooth selfie '
+                                                                'remote, the phone\'s volume buttons or a USB '
+                                                                'shutter (on some headphones) release the shutter '
+                                                                'on all phones. The camera key, Enter and Space '
+                                                                'work too. While On, the volume buttons do not '
+                                                                'change the volume. Works while SyncCamPhone is '
+                                                                'on screen.'],
                    ['Remote trigger', 'button', 'Chapter 8 (not in RE_SyncCamPhone).'],
-                   ['LED test', 'Wi-Fi asym, LED s, LED capture', 'Technical timing test.'],
+                   ['LED test', 'Wi-Fi asym us, LED s, LED capture', 'Technical timing test with a fast LED '
+                                                                     '(chapter 10.3).'],
                    ['Info', '', 'Table of all phones, clock graph and log (useful when something does not '
                                 'work).'],
+                   ['Reset &amp; backup', 'buttons', 'Save, load and reset settings and calibrations (chapter '
+                                                     '7.5).'],
                    ['About', '', 'Version, authors and licence; a tap opens the GitHub page.']],
                   [34, 52, 84])]
+    out += [PageBreak(), P('7.5 Reset &amp; backup', 'h2'),
+            P('At the end of SYSTEM (CONTROL phone) and at the end of a camera phone\'s own settings. The left '
+              'column is for the <b>settings</b>, the right one for the <b>calibrations</b>. <b>Save</b> is at '
+              'the top, since you should save the settings before resetting them.'),
+            pic('set_reset', width=110 * mm if CUR['lang'] == 'en' else 90 * mm,
+                caption='Reset &amp; backup on the CONTROL phone. A camera phone shows only the calibrations column.'),
+            table([['', 'What it contains'],
+                   ['Settings', 'Everything set on the CONTROL phone (all four tabs). A settings file can be loaded '
+                                'on any phone, e.g. to give your settings to a friend.'],
+                   ['Calibrations', '<b>This phone only</b>: what it measured or learnt itself - the clock speed '
+                                    'compared with each CONTROL phone, the frame rate and line step, timestamp and '
+                                    'sound offsets, the telephoto zoom, the white balance calibration, the astro '
+                                    'correction and the position of the floating remote buttons.']], [34, 136]),
+            Spacer(1, 3 * mm),
+            *bullets(['<b>Save settings</b> / <b>Save calibrations</b>: writes a new text file to '
+                      '<b>Download/SyncCamPhone/Backup</b>, e.g. settings_Pixel-7a-D1D4_20261206_0930.txt. Older '
+                      'files are kept.',
+                      '<b>Load …</b>: Android\'s file picker opens at the Backup folder. Choose a file; a message '
+                      'shows which phone it comes from and when it was saved. After <b>Load</b> the screen restarts '
+                      'with the loaded values. Calibrations from another phone get an extra warning: they belong '
+                      'to the phone that measured them.',
+                      '<b>Reset settings</b>: all settings back to the defaults. With <b>also on the camera '
+                      'phones</b> (ticked by default) the connected camera phones forget their stored CONTROL '
+                      'settings too, so a camera phone that later becomes the CONTROL phone starts with the '
+                      'defaults. The camera phones display <b>Settings reset by the CONTROL</b>. A camera phone '
+                      'has no Save settings button: if it was used as the CONTROL phone before and you want to '
+                      'keep those settings, start it once as the CONTROL phone and save them beforehand.',
+                      '<b>Reset calibrations</b>: deletes the calibrations of this phone only, after a warning. '
+                      'The sync then starts again like the first time (red at first).']),
+            tip('The files are plain text and need no permission. Copy the Backup folder to your PC together with '
+                'the photos: after a new installation, <b>Load</b> brings everything back.')]
     return out
 
 
@@ -733,10 +962,10 @@ def ch_remote():
           'SyncCamPhone switches its own cameras off but keeps the clock sync running in the background. A floating '
           '<b>3D</b> button on the CONTROL phone presses the other app\'s shutter or record button on all phones at '
           'the same moment.'),
-        P('The remote trigger is only in <b>SyncCamPhone</b>. In <b>RE_SyncCamPhone</b> the SYSTEM tab shows '
+        P('The remote trigger exists only in <b>SyncCamPhone</b>. In <b>RE_SyncCamPhone</b> the SYSTEM tab shows '
           '"Not available in this version of the app".'),
         warn('The other app takes the photo or starts the video 0 to 2 frames (0 to about 70 ms) after the press, '
-             'differently on each phone, and its video frames are not kept in step. Use the remote trigger for '
+             'differently on each phone, and its video frames are not kept in sync. Use the remote trigger for '
              '<b>still scenes</b> (landscapes, buildings); for moving subjects use SyncCamPhone\'s own modes.'),
         P('One-time setup', 'h2'),
         *steps(['On <b>every phone</b>: Android Settings → Apps → SyncCamPhone → three-dot menu '
@@ -747,10 +976,11 @@ def ch_remote():
                 'floating button).']),
         P('Use', 'h2'),
         *steps(['In SyncCamPhone on the CONTROL phone: Settings → SYSTEM → <b>Start remote trigger</b>.',
-                'Open the camera app on all phones and choose the same mode and settings.',
-                'Wait until the floating <b>3D</b> button is green, then tap it. All phones press the shutter (or '
-                'record button) 0.4 s later at the same moment. Drag the 3D button away from the app\'s own '
-                'buttons, so that it does not cover them.',
+                'Open the camera app (e.g. Google Camera) on all phones and choose the same photo/video mode and '
+                'settings.',
+                'Drag the floating <b>3D</b> button away from the open app\'s own buttons so that it does not '
+                'cover them. Wait until the 3D button turns green, then tap it. All phones press the shutter (or '
+                'record button) 0.4 s later, at the same moment.',
                 'To stop: return to SyncCamPhone on the CONTROL phone and press <b>Stop remote trigger</b>. The '
                 'normal cameras and the sync start again.']),
         P('Colour of the 3D button', 'h2'),
@@ -768,19 +998,26 @@ def ch_files():
           'for the same photo or video; the ending tells the side.'),
         table([['File', 'Content'],
                ['3D_img_0012-l.jpg', 'Photo #12 of the left phone (-r: right phone).'],
-               ['3D_img_0012-l.dng', 'Raw photo, or the merged 16-bit DNG of an HDR / Astro photo.'],
+               ['3D_img_0012-l.dng', 'Raw photo (Save DNG on), or the merged 16-bit DNG of an HDR+ / Astro photo.'],
                ['3D_vid_0003-l.mp4', 'Video #3 of the left phone.'],
                ['Timelapse_0120/3D_img_0120-l.jpg', 'Photos of a time-lapse series, in its own folder.'],
-               ['Frames/3D_img_0012_frame0-l.dng', 'Single frames of a burst (only with Burst single DNGs, and '
+               ['Frames/3D_img_0012_frame0-l.dng', 'Single frames of a burst (only with experimental Burst single DNGs, and '
                                                     'Astro).'],
                ['Info/3D_img_0012_info-l.txt', 'Technical information (exposures, timing, merge).'],
                ['Mono/2D_img_0005.jpg', 'Photos and videos of the MONO mode.']], [62, 108]),
+        P('DNG files', 'h2'),
+        P('The DNG files are compressed without loss (SYSTEM → <b>DNG compression: lossless</b>): the raw data '
+          'are identical, the files about 40 % of the size (single frames about 17 %). Each DNG contains the app\'s JPEG as its preview and the photo\'s colour data, so raw '
+          'editors show colours close to the JPEG.'),
+        tip('<b>RawTherapee</b> ignores the tone curve stored in a DNG, so the picture first looks flat and dark. '
+            'In the Exposure tool choose <b>Auto-Matched Tone Curve</b>: RawTherapee then matches the embedded '
+            'JPEG.'),
         P('Copying to a PC', 'h2'),
         *steps(['Connect each phone with a USB cable and choose <b>File transfer</b> on the phone.',
                 'Copy <b>Download/SyncCamPhone</b> from both phones into one folder on the PC.',
                 'Stereo software pairs the left and right files by the same number and the -l / -r ending.']),
         tip('The numbering continues after the highest number found on any phone, also in the folder of earlier '
-            'versions (Download/CamSyncProbe). If you delete all files on all phones, it starts again at 0001; '
+            'versions (Download/CamSyncProbe). If you delete all the previous images taken with SyncCamPhone on all phones, it starts again at 0001; '
             'copy the files to the PC first, otherwise new photos get the same numbers as old ones.'),
         P('RE_SyncCamPhone and the file numbers', 'h2'),
         P('RE_SyncCamPhone has no permission to read photos and videos, so it does not see the files of '
@@ -796,7 +1033,7 @@ def ch_files():
 
 def ch_trouble():
     rows = [['Problem', 'What to do'],
-            ['SYNC stays red', 'Check that all phones are on the same Wi-Fi (the CONTROL phone\'s hotspot) and '
+            ['SYNC stays red', 'Check that all phones are on the same Wi-Fi (the hotspot of one of the phones) and '
                                'that SyncCamPhone is open on them. Wait 20–40 s after starting.'],
             ['The camera phone\'s picture flickers', 'It is on another Wi-Fi than the CONTROL phone: connect it to '
                                                      'the same network.'],
@@ -804,65 +1041,128 @@ def ch_trouble():
                                'being aligned).'],
             ['Sync lost after a while', 'The CONTROL phone\'s screen went off or another app was opened: return '
                                         'to SyncCamPhone; the cameras reconnect.'],
+            ['"Not in sync - photo not taken"', 'The phones were not in sync within 8 s after the press. Wait for '
+                                                'the green SYNC and press again (chapter 5.1).'],
             ['Red note "Both LEFT / Both RIGHT"', 'Two phones chose the same side: restart one of them with the '
                                                   'other side (chapter 2).'],
             ['Red note "Different lens"', 'A camera phone has used another lens than the CONTROL phone for more '
                                            'than 3 s (chapter 4).'],
-            ['Red note "… not available in photo mode"', 'This lens does not work in photo mode on this '
-                                                              'phone; Main is used. Use it in video mode.'],
+            ['Red note "… not available … on this phone - Main used"', 'This lens does not work in this mode on '
+                                                                     'this phone; Main is used. Use the lens in '
+                                                                     'the mode named in the note.'],
+            ['Note "Still saving the previous photo"', 'A phone has not saved the last photo yet: wait a moment '
+                                                       'and press again (chapter 5.1).'],
+            ['Time-lapse: "interval too short"', 'Saving a shot takes longer than the interval. The series goes '
+                                                 'on and waits for every shot; choose a longer interval '
+                                                 '(chapter 5.6).'],
+            ['Something behaves oddly after many changes', 'SYSTEM → Reset &amp; backup: <b>Save settings</b> '
+                                                           'first, then <b>Reset settings</b> (chapter 7.5).'],
             ['Pictures of the two phones differ in brightness or colour', 'Press AE again; use <b>auto '
-                                                                          'shared</b> white balance.'],
-            ['The photo takes long to appear', 'HDR, Night and Astro merge several frames: a few seconds '
+                                                                          'shared</b> white balance and <b>Same '
+                                                                          'brightness on all phones: on</b>.'],
+            ['The photo takes long to appear', 'HDR+ and Astro merge several frames: a few seconds '
                                                '(Astro longer). Keep <b>GPU merge On</b>.'],
+            ['HDR+ in the dark uses no long frames', 'Run the <b>Long-frame test</b> (chapter 7.4). A red note '
+                                                     '"Long-frame test FAILED" means that phone needs the test '
+                                                     'again.'],
+            ['HDR+ photo is blurred in the dark', 'Hold the phones steadier or use a tripod; a lower <b>Night '
+                                                  'shutter</b> or <b>OIS factor</b> gives shorter frames.'],
             ['Astro photo is blurred', 'The phones moved: use a stable tripod, do not touch them during the '
                                        'series, avoid wind.'],
-            ['Faces look smeared or waxy', 'Use Night <b>on</b> (moving parts stay sharp), or JPEG with '
-                                           'Slowest shutter 1/60 s or 1/125 s for fast movement (chapter 5.3).'],
-            ['Note "Not enough light"', 'Brighten with the brightness or ISO slider, or raise Max ISO / Slowest '
-                                        'shutter and press AE again (chapter 5.3).'],
-            ['Dark areas are noisy', 'Use HDR or Astro instead of JPEG; increase Max ISO only if needed.'],
-            ['The phone is full', 'Copy the files to a PC and delete them on the phone. Turn off <b>Burst single '
-                                  'DNGs</b> (300 MB per photo).'],
+            ['Faces look blurred', 'Use HDR+ (moving parts are taken from one frame), or JPEG with Slowest '
+                                   'shutter 1/60 s or 1/125 s for fast movement (chapter 5.3).'],
+            ['Note "Not enough light"', 'Use HDR+, brighten with the brightness or ISO slider, or raise Max ISO / '
+                                        'Slowest shutter and press AE again (chapter 5.3).'],
+            ['Dark areas are noisy', 'Use HDR+ or Astro instead of JPEG.'],
+            ['The phone is full', 'Copy the files to a PC and delete them on the phone. Keep <b>DNG compression: '
+                                  'lossless</b> and turn off <b>Burst single DNGs</b> (300 MB per photo).'],
             ['Cameras switched off', 'Standby: tap the CONTROL screen.'],
+            ['The leveller is not at 0 on a level phone', 'Set the phone\'s Level / Pitch offset (chapter 7.4, '
+                                                          'Leveller).'],
             ['The 3D button does not appear', 'Allow display over other apps for SyncCamPhone on the CONTROL phone '
                                               '(RE_SyncCamPhone has no remote trigger).'],
             ['A Bluetooth remote changes the volume', 'Turn on SYSTEM → <b>Hardware keys as shutter</b> on the '
-                                                      'CONTROL phone (chapter 7.5).'],
+                                                      'CONTROL phone (chapter 7.4).'],
             ['Yellow note "… already existed, saved as … (1)"', 'A photo with this number was already on that '
                                                               'phone (chapter 9). The next numbers continue '
                                                               'after it.'],
             ['Installation: "not compatible"', 'The phone has Android 9 or older; SyncCamPhone needs Android 10 '
                                                 'or newer.'],
-            ['A new phone model does not sync', 'Run Probe → Timing test on it: it shows whether its camera can '
-                                                'be kept in step.']]
+            ['A new phone model does not sync', 'Run the troubleshooting tests on it (chapter 10.3).']]
+    tests = [['Test', 'Where', 'What it shows'],
+             ['Camera info', 'Probe', 'All cameras and lenses of the phone and what they support (formats, '
+                                      'sizes, frame rates, exposure range).'],
+             ['Timing test', 'Probe', 'Whether the phone\'s camera can be kept in sync: how exactly its frames '
+                                      'follow a set frame time.'],
+             ['Dark frames (ISO noise test, ~2.5 min)', 'Probe', 'The sensor noise and warm pixels at several ISOs, '
+                                                                 'short and 16 s frames (cover the camera with a '
+                                                                 'dark cloth). Used to tune Astro for a new phone '
+                                                                 'model.'],
+             ['Physical RAW test (wide / tele, ~2 min)', 'Probe', 'Whether the ultra-wide and the telephoto '
+                                                                  'deliver their own raw images.'],
+             ['Astro start-timing test (~7 min)', 'Probe', 'How exactly the phone starts a series of long '
+                                                           'exposures; the result is kept and used to start '
+                                                           'Astro series together.'],
+             ['Long-frame test (HDR+)', 'SYSTEM', 'When the phone\'s long frames start and how long they last '
+                                                  '(chapter 7.4). Needed for HDR+ long frames.'],
+             ['LED test', 'SYSTEM', 'The real synchronisation of two phones, filmed with a fast LED (needs an '
+                                    'LED blinking at a known rate). The result gives the Wi-Fi asymmetry.'],
+             ['Frame alignment: Off (tests only)', 'SYSTEM', 'Switches the frame alignment off, to compare. Keep it '
+                                                             'On for normal use.'],
+             ['Info', 'SYSTEM', 'Table of all phones, the clock graph and the log.']]
     return [h1('10. Tips and troubleshooting'),
-            P('Good stereo pictures', 'h2'),
-            *bullets(['Keep the phones level and parallel; the lenses at the same height.',
-                      'The lens distance of a typical bar (6–7 cm, like human eyes) suits subjects from about '
-                      '2 m away. For distant landscapes a wider base gives more depth.',
+            P('10.1 Good stereo pictures', 'h2'),
+            *bullets(['Keep the phones level and parallel; the lenses at the same height. The leveller (chapter '
+                      '7.4) helps.',
+                      'With the phones side by side in landscape, the lens distance is about the length of a phone '
+                      '(L, typically 15 cm). At 28 mm focal length (FL, 35 mm equivalent) this suits objects from '
+                      'about 4 m away and more. The closest object distance is about 30 × L × FL / 35 (here 30 × '
+                      '0.15 m × 28 / 35 ≈ 3.6 m). Overlapping the phones decreases the lens distance, so closer '
+                      'objects can be taken. Such images should be corrected by suitable automatic alignment '
+                      'software like StereoPhoto Maker or StereoMate (https://github.com/crunchy3d/StereoMate).',
                       'Avoid very close objects at the picture edges: they are hard to view in 3D.',
-                      'For video, avoid fast panning: keep the rig steady or on a tripod.']),
-            P('Problems', 'h2'),
-            table(rows, [55, 115])]
+                      'For video, avoid panning: keep the rig steady or use a tripod. Each movement may be corrected '
+                      'differently by each camera\'s OIS and cause stereo misalignment.',
+                      'Battery: the role of a phone (CONTROL or CAMERA) makes almost no difference, and neither '
+                      'does the hotspot. Heat matters more: in the sun or after long series the phones get warm '
+                      'and use more power.']),
+            P('10.2 Problems', 'h2'),
+            table(rows, [55, 115]),
+            PageBreak(),
+            P('10.3 Troubleshooting tests', 'h2'),
+            P('The app contains several tests that help to find out why a phone model does not work as expected. '
+              'Start <b>Probe (camera tests)</b> on the start screen for the camera tests; the others are in the '
+              'SYSTEM settings. The Probe reports are saved in <b>Download/SyncCamPhone</b>; <b>Share</b> sends them '
+              '(e.g. by e-mail). '
+              'If you want help with a phone model that is not listed in this manual, run the Probe tests '
+              'and send the reports.'),
+            pic('probe_screen', width=65 * mm, caption='The Probe screen. It is always shown in portrait: turn the phone upright to read it.'),
+            table(tests, [48, 20, 102])]
 
 
 def ch_appendix():
     rows = [['Tab', 'Setting', 'Default'],
-            ['PHOTO', 'Lens / Aspect / Format / Extra frames', 'Main / 4:3 / JPEG / 3'],
-            ['', 'JPEG quality / Sharpening / Local contrast', '95 / Normal / Normal'],
-            ['', 'JPEG / RAW: Slowest shutter / Max ISO / Night', '1/31 s / 800 / off'],
-            ['', 'AE: max clipped %', '0.1'],
-            ['', 'Time-lapse / interval / frames / AE', 'Off / 10 s / 100 / locked at start'],
-            ['HDR &amp; ASTRO', 'Max ISO / Slowest shutter / Movement', '800 / longest / sharp'],
-            ['', 'Brightness', 'natural'],
+            ['PHOTO', 'Lens / Aspect / Format / Save DNG', 'Main / 16:9 / JPEG / off'],
+            ['', 'Self-timer s', '0 (off)'],
+            ['', 'JPEG: Slowest shutter / Max ISO', '1/31 s / 400'],
+            ['', 'HDR+: Indoor shutter / Indoor ISO', '1/31 s / 400'],
+            ['', 'HDR+: Night shutter / Night ISO / Max frames', '1/4 s / 800 / 15'],
             ['', 'Astro: Duration / Light frame steps / Astro WB', '1 min / 3 EV / neutral sky'],
+            ['', 'Astro: Light colour / Brightness', 'Soft / natural'],
+            ['', 'JPEG quality / Sharpening / Local contrast', '95 / Normal / Normal'],
+            ['', 'AE: max clipped %', '0.1'],
+            ['', 'Time-lapse / interval / frames / AE', 'Off / 5 s / 300 / locked at start'],
             ['VIDEO', 'Resolution / fps / bit rate / mode', '4K / 29.8 / auto / VBR'],
-            ['', 'Codec / Conform to 30 fps / Sound offset', 'H.264 / on / auto'],
+            ['', 'Codec / Conform to 30 fps / Sound offset (this phone)', 'H.264 / on / auto'],
             ['', 'Fill lost frames / Preview', 'off / 1920'],
             ['WB · TONE · FOCUS', 'White balance / Tone / Focus', 'auto shared / standard / auto'],
             ['SYSTEM', 'Standby after s / Photo JPEG', '120 / camera'],
-            ['', 'Burst single DNGs / GPU merge / Anti-flicker / Frame alignment', 'off / On / Off / On'],
-            ['', 'Sync controller / Timestamp offset / Hardware keys as shutter', 'P + rate / 0 / Off']]
+            ['', 'Burst single DNGs / DNG compression / GPU merge', 'off / lossless / On'],
+            ['', 'Anti-flicker / Same brightness on all phones', 'Off / on'],
+            ['', 'JPEG AE learning / OIS factor', 'off / 30'],
+            ['', 'Frame alignment / Sync controller / Timestamp offset', 'On / P + rate / 0'],
+            ['', 'Leveller / Moving line / Dashed line / offsets', 'On / On / On / 0'],
+            ['', 'Front lens / Hardware keys as shutter', 'offered / Off']]
     return [h1('11. Appendix: default settings'), table(rows, [35, 80, 55], bold_first=True),
             Spacer(1, 8 * mm),
             Paragraph('SyncCamPhone – Damir Vrancic and Claude, ' + t(VERSION) + '.', S['small'])]
@@ -873,7 +1173,7 @@ def build(lang):
     TR.clear()
     CUR['lang'] = lang
     del MISSING[:]
-    out = HERE.parent / (OUT_BASE + ('' if lang == 'en' else '_' + lang.upper()) + '.pdf')
+    out = HERE.parent / (OUT_BASE + '_' + SUFFIX.get(lang, lang.upper()) + '.pdf')
     if lang != 'en':
         TR.update(json.load(open(HERE / 'lang' / (lang + '.json'), encoding='utf-8')))
     doc = Doc(str(out), pagesize=A4, leftMargin=20 * mm, rightMargin=20 * mm, topMargin=18 * mm,
